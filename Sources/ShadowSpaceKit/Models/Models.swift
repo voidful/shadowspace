@@ -118,6 +118,11 @@ struct ProxyNode: Codable, Identifiable, Hashable {
         }
     }
 
+    /// 與伺服器之間走 UDP（QUIC、WireGuard、mKCP）的節點。
+    var runsOverUDP: Bool {
+        [.hysteria2, .tuic, .wireguard, .masque].contains(proto) || network == "kcp" || alpn == ["h3"]
+    }
+
     /// 節點列表用的傳輸層名稱；一般 TCP 不顯示。
     var transportLabel: String? {
         switch network {

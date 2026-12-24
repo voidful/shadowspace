@@ -77,13 +77,14 @@ private struct PreparedSingBoxConfig: @unchecked Sendable {
     let tagByNodeID: [UUID: String]
     let tagByGroupID: [UUID: String]
     let xray: EngineManager.XrayLaunch?
-    /// Xray 無法使用的節點與原因
-    let xrayRejected: [UUID: String]
+    /// 核心不支援、已停用的節點與原因
+    let rejected: [UUID: String]
 }
 
 private extension SingBoxBuildWork {
-    /// 產生 sing-box 設定；有節點需要 Xray 時，一併配好本機連接埠並驗證 Xray 設定。
+    /// 產生並驗證 sing-box 設定；有節點需要 Xray 時，一併配好本機連接埠並驗證 Xray 設定。
     func prepare() throws -> PreparedSingBoxConfig {
+        guard let singbox = EngineManager.findBinary() else { throw EngineManager.EngineError.binaryNotFound }
         let xrayNodes = nodes.filter(\.needsXray)
         var bridge: XrayBridge?
         var launch: EngineManager.XrayLaunch?
@@ -112,11 +113,18 @@ private extension SingBoxBuildWork {
         }
         let result = SingBoxConfigBuilder.build(
             nodes: nodes, selectedID: selectedID, settings: settings, mode: mode,
-            groups: groups, rules: rules, xray: bridge)
+            groups: groups, rules: rules, xray: bridge,
+            tunStack: settings.tunMode && EngineManager.firewallBlocksIncoming() ? "gvisor" : "mixed")
+        var config = result.json
+        let unsupported = try EngineManager.disableUnsupportedNodes(
+            in: &config, nodeTags: Set(result.tagByNodeID.values), binary: singbox)
+        for (id, tag) in result.tagByNodeID {
+            if let reason = unsupported[tag] { rejected[id] = reason }
+        }
         return PreparedSingBoxConfig(
-            data: try SingBoxConfigBuilder.jsonData(result.json),
+            data: try SingBoxConfigBuilder.jsonData(config),
             tagByNodeID: result.tagByNodeID, tagByGroupID: result.tagByGroupID,
-            xray: launch, xrayRejected: rejected)
+            xray: launch, rejected: rejected)
     }
 }
 
@@ -171,6 +179,8 @@ final class AppState: ObservableObject {
     @Published var sidebarSelection: SidebarItem = .home
 
     @Published var connectionState: ConnectionState = .disconnected
+    /// 核心在執行，但經由目前的出口連不出去（伺服器沒回應、旅館 Wi-Fi 還沒登入…）。只有連線中才會是 true。
+    @Published private(set) var serverUnreachable = false
     /// 即時流量統計獨立成 store，避免每秒更新重繪整個 App（見 TrafficStatsStore）。
     let traffic = TrafficStatsStore()
     /// 高頻日誌與連線清單也各自隔離，避免它們發布時讓整個主視窗重繪。
@@ -209,11 +219,15 @@ final class AppState: ObservableObject {
     private var tagByNodeID: [UUID: String] = [:]
     private var tagByGroupID: [UUID: String] = [:]
     private var systemProxyActive = false
+    private var attempt = 0                         // 第幾次連線；過期的那一輪不可再動引擎或狀態
+    private var healthTask: Task<Void, Never>?
+    private var wakeObserver: NSObjectProtocol?
+    private var runningAPIPort: Int?                // 執行中核心實際使用的 API 埠（設定的埠被占用時會改用別的）
     private var activeTransport: ConnectionTransport?
     private let systemProxyController = SystemProxyController()
 
     private var api: ClashAPIClient {
-        ClashAPIClient(port: settings.apiPort, secret: settings.apiSecret)
+        ClashAPIClient(port: runningAPIPort ?? settings.apiPort, secret: settings.apiSecret)
     }
 #endif
 
@@ -245,11 +259,19 @@ final class AppState: ObservableObject {
 #endif
     }
 
+    /// 首頁與選單列共用的狀態標題。核心啟動了但連不到伺服器時，不能只顯示「已連線」。
+    var statusTitle: String {
+        serverUnreachable ? String(localized: "連不到伺服器") : connectionState.label
+    }
+
     /// 首頁連線狀態的完整說明句。
     var transportStatusSentence: String {
 #if APP_STORE
         return "透明代理已就緒，流量正透過「\(selectedOutboundName)」轉送"
 #else
+        guard mode != .direct else {
+            return String(localized: "目前為直連，流量不經過 VPN。要恢復請切回「規則」或「全域」。")
+        }
         return activeTransport?.statusSentence ?? ""
 #endif
     }
@@ -386,6 +408,13 @@ final class AppState: ObservableObject {
             Task { @MainActor in self?.handleNetworkChange(satisfied: satisfied) }
         }
         netMonitor.start()
+#if !APP_STORE
+        // 睡眠醒來後網路可能已經換了，或伺服器連不上了：立刻重新確認，不等下一輪
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.startHealthChecks(after: .seconds(3)) }
+        }
+#endif
         if settings.autoCheckUpdates { checkForUpdates() }
     }
 
@@ -504,6 +533,7 @@ final class AppState: ObservableObject {
     private func handleNetworkChange(satisfied: Bool) {
         defer { lastNetSatisfied = satisfied }
 #if !APP_STORE
+        if connectionState == .connected { startHealthChecks(after: .seconds(1)) }
         // 主要網路服務可能變了（例如 Wi-Fi↔乙太網路）：防抖後交給背景序列控制器。
         // 控制器會比對已套用狀態；代理設定自己觸發的重複 NWPath 事件不會再執行 networksetup。
         if satisfied, connectionState == .connected, case .systemProxy(let port) = activeTransport {
@@ -552,6 +582,11 @@ final class AppState: ObservableObject {
             logs.replace(with: ["[原生引擎] 此節點需要原生尚未支援的功能，已自動改用 sing-box 引擎"])
         }
 
+        attempt += 1
+        let mine = attempt
+        /// 等待期間引擎可能已經意外停止並收尾完畢，使用者也可能重新按了連線。
+        func isCurrent() -> Bool { mine == attempt && connectionState == .connecting }
+
         do {
             // 核心不存在就自動下載，新手不用碰終端機。Xray 只有目前選的節點需要時才抓。
             var missing: [EngineCore] = EngineManager.findBinary() == nil ? [.singbox] : []
@@ -570,19 +605,31 @@ final class AppState: ObservableObject {
                 engineInstallStatus = nil
             }
 
+            var effective = settings
+            if !LoopbackPorts.isFree(settings.apiPort) {
+                effective.apiPort = try LoopbackPorts.allocate(1)[0]
+            }
             let work = SingBoxBuildWork(
                 nodes: nodes, selectedID: selectedNodeID,
-                settings: settings, mode: mode, groups: groups, rules: rules)
+                settings: effective, mode: mode, groups: groups, rules: rules)
             let prepared = try await Task.detached(priority: .userInitiated) { try work.prepare() }.value
-            if let node = resolvedNode, let reason = prepared.xrayRejected[node.id] {
+            let chosen = nodes.filter { node in
+                selectedGroup.map { $0.memberNodeIDs.contains(node.id) } ?? (node.id == resolvedNode?.id)
+            }
+            if let node = chosen.first, let reason = prepared.rejected[node.id],
+               chosen.allSatisfy({ prepared.rejected[$0.id] != nil }) {
                 throw EngineManager.EngineError.checkFailed("「\(node.name)」\(reason)")
             }
             tagByNodeID = prepared.tagByNodeID
             tagByGroupID = prepared.tagByGroupID
+            runningAPIPort = effective.apiPort
 
             logs.replace(with: nodes.compactMap { node in
-                prepared.xrayRejected[node.id].map { "[Xray] 略過「\(node.name)」：\($0)" }
+                prepared.rejected[node.id].map { "[略過] 核心不支援「\(node.name)」：\($0)" }
             })
+            if effective.apiPort != settings.apiPort {
+                appendLog("[API] 連接埠 \(settings.apiPort) 被占用，這次改用 \(effective.apiPort)")
+            }
             try Task.checkCancellation()   // 啟動引擎前（含引擎已安裝的常見路徑）給取消一個機會
             if work.settings.tunMode {
                 try engine.startPrivileged(configData: prepared.data, xray: prepared.xray)
@@ -590,20 +637,28 @@ final class AppState: ObservableObject {
                 try engine.start(configData: prepared.data, xray: prepared.xray)
             }
 
-            guard await api.waitReady() else {
+            let ready = await api.waitReady()
+            guard isCurrent() else { return }
+            try Task.checkCancellation()   // 引擎起來後、動系統代理前再檢查一次（catch 會 engine.stop()）
+            guard ready else {
                 engine.stop()
                 let tail = logs.tailText(limit: 5)
                 throw EngineManager.EngineError.startFailed(
                     tail.isEmpty ? "API 無回應，可能是連接埠被占用" : tail)
             }
-            try Task.checkCancellation()   // 引擎起來後、動系統代理前再檢查一次（catch 會 engine.stop()）
             await api.setMode(mode.clashMode)
+            // 核心會優先採用它上次記住的節點，要明確告訴它現在選的是哪一個
+            if let id = selectedNodeID, let tag = tagByGroupID[id] ?? tagByNodeID[id] {
+                try? await api.selectNode(group: SingBoxConfigBuilder.selectorTag, tag: tag)
+            }
+            guard isCurrent() else { return }
 
             // TUN 模式由引擎接管路由，不需要動系統代理
             if !work.settings.tunMode && work.settings.autoSystemProxy {
+                systemProxyActive = true   // 先標記：套用期間引擎若停止，收尾時才會一併還原
                 try await systemProxyController.enableIfNeeded(
                     port: work.settings.mixedPort, bypassHosts: proxyServerHosts)
-                systemProxyActive = true
+                guard isCurrent() else { return }
                 try Task.checkCancellation()
             }
 
@@ -612,9 +667,15 @@ final class AppState: ObservableObject {
             activeTransport = ConnectionTransport(tun: work.settings.tunMode,
                                                   systemProxy: systemProxyActive, port: work.settings.mixedPort)
             connectionState = .connected
+            startHealthChecks()
             save()
+            if !prepared.rejected.isEmpty {
+                toastMessage = "核心不支援其中 \(prepared.rejected.count) 個節點，已略過；原因請看日誌"
+            }
         } catch {
+            guard isCurrent() else { return }
             engine.stop()
+            runningAPIPort = nil
             if systemProxyActive {
                 await systemProxyController.disable()
                 systemProxyActive = false
@@ -755,10 +816,43 @@ final class AppState: ObservableObject {
     private func handleUnexpectedExit(status: Int32) async {
         // 必須在 teardown 之前擷取——teardown 會把 systemProxyActive 清成 false。
         let keepProxy = settings.killSwitch && systemProxyActive
+        connectionState = .stopping   // 收尾要等系統代理還原；期間不可再變成已連線，也不可重新開始檢查
         await teardownAfterStop(keepSystemProxy: keepProxy)
-        errorMessage = keepProxy
-            ? "引擎意外停止（代碼 \(status)）。Kill switch 已啟用：系統代理保持開啟以阻擋流量外洩。請重新連線恢復上網，或結束 App 還原網路設定。"
-            : "引擎意外停止（代碼 \(status)）。可到「日誌」分頁查看原因。"
+        let next = keepProxy
+            ? "Kill switch 已啟用：系統代理保持開啟以阻擋流量外洩。請重新連線恢復上網，或結束 App 還原網路設定。"
+            : "目前流量不經過 VPN，請重新連線。"
+        errorMessage = ["引擎意外停止（代碼 \(status)）。\(next)", logs.tailText(limit: 3)]
+            .filter { !$0.isEmpty }.joined(separator: "\n\n")
+    }
+
+    // MARK: - 連線檢查
+
+    /// 核心啟動只代表本機這端準備好了。連線期間定期經由目前的出口實際連一次外面；
+    /// 連續兩次失敗才提醒，成功就清除，不會主動中斷連線。
+    /// 檢查失敗時，核心的自動群組也會立刻改選別的節點（它自己的定期測速要等好幾分鐘）。
+    private func startHealthChecks(after delay: Duration = .zero) {
+        healthTask?.cancel()
+        guard connectionState == .connected, nativeEngine == nil, mode != .direct else {
+            serverUnreachable = false
+            return
+        }
+        let client = api
+        let url = settings.effectiveLatencyTestURL
+        healthTask = Task { [weak self] in
+            var failures = 0
+            var pause = delay
+            while true {
+                try? await Task.sleep(for: pause)
+                // 線路壅塞或掉包時 5 秒常常不夠；伺服器真的沒回應時，核心自己大約 5 秒就會放棄
+                let reachable = await client.urlDelay(tag: SingBoxConfigBuilder.selectorTag, url: url,
+                                                      timeoutMs: 10_000) != nil
+                guard !Task.isCancelled, let self else { return }
+                failures = reachable ? 0 : failures + 1
+                if reachable { self.serverUnreachable = false }
+                if failures >= 2 { self.serverUnreachable = true }
+                pause = .seconds(reachable ? 60 : failures < 2 ? 5 : 15)
+            }
+        }
     }
 #endif
 
@@ -766,6 +860,8 @@ final class AppState: ObservableObject {
         trafficTask?.cancel()
         trafficTask = nil
 #if !APP_STORE
+        healthTask?.cancel()
+        serverUnreachable = false
         proxyReapplyTask?.cancel()
         proxyReapplyTask = nil
         if systemProxyActive && !keepSystemProxy {
@@ -773,6 +869,7 @@ final class AppState: ObservableObject {
             systemProxyActive = false
         }
         engine.stop()
+        runningAPIPort = nil
         nativeEngine?.stop()
         nativeEngine = nil
         activeTransport = nil
@@ -836,7 +933,10 @@ final class AppState: ObservableObject {
         // sing-box 可熱切換模式，不需重連
         guard connectionState == .connected else { return }
         let client = api
-        Task { await client.setMode(newMode.clashMode) }
+        Task { [weak self] in
+            await client.setMode(newMode.clashMode)
+            self?.startHealthChecks()
+        }
 #endif
     }
 
@@ -853,11 +953,15 @@ final class AppState: ObservableObject {
         }
         // sing-box 可熱切換出口，不需重連
         guard connectionState == .connected else { return }
-        guard let tag = tagByGroupID[id] ?? tagByNodeID[id] else { return }
+        guard let tag = tagByGroupID[id] ?? tagByNodeID[id] else {   // 連線後才加入的節點，執行中的核心還不認得
+            toastMessage = "已儲存，重新連線後生效"
+            return
+        }
         let client = api
         Task { [weak self] in
             do {
                 try await client.selectNode(group: SingBoxConfigBuilder.selectorTag, tag: tag)
+                self?.startHealthChecks()
             } catch {
                 await MainActor.run {
                     self?.toastMessage = "節點切換失敗，已記住選擇，重新連線後生效"

@@ -163,6 +163,10 @@
 "本機代理已就緒。請將 App 的 HTTP 或 SOCKS 代理設為 127.0.0.1:%lld。" = "The local proxy is ready. Set your app's HTTP or SOCKS proxy to 127.0.0.1:%lld.";
 "系統代理已就緒。使用系統代理的 App 會依目前模式分流。" = "The system proxy is ready. Apps that use it are routed according to the current mode.";
 "TUN 已接管系統路由，流量會依目前模式分流。" = "TUN is active. Traffic is routed according to the current mode.";
+"連不到伺服器" = "Server unreachable";
+"引擎正在執行，但「%@」沒有回應。若旅館或機場的 Wi-Fi 還沒登入，先切到「直連」，開 http://captive.apple.com 完成登入，再切回原本的模式。登入後仍連不上，到「設定」把「直連 DNS」改成「系統解析」，再重新連線。" = "The engine is running, but “%@” is not responding. If this hotel or airport Wi-Fi needs a login, switch to Direct, open http://captive.apple.com to log in, then switch back. If it still fails after the login, set Direct DNS to System resolver in Settings and reconnect.";
+"目前為直連，流量不經過 VPN。要恢復請切回「規則」或「全域」。" = "Direct mode: traffic is not going through the VPN. Switch back to Rule or Global to use it.";
+"直連中，流量不經過 VPN" = "Direct, not using the VPN";
 "macOS 未啟動 ShadowSpace 的透明代理。請確認系統設定已允許 ShadowSpace 的網路擴充功能。" = "macOS did not start the ShadowSpace transparent proxy. Check that the ShadowSpace network extension is allowed in System Settings.";
 "macOS 尚未停止 ShadowSpace 的透明代理。請稍候再試。" = "macOS has not stopped the ShadowSpace transparent proxy. Wait a moment and try again.";
 "尚未連線" = "Not connected";

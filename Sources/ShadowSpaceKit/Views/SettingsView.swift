@@ -18,6 +18,7 @@ struct SettingsView: View {
     ]
     private let localDNSPresets: [(String, String)] = [
         ("AliDNS (223.5.5.5)", "223.5.5.5"),
+        ("AliDNS DoH", "https://223.5.5.5/dns-query"),
         ("DNSPod (119.29.29.29)", "119.29.29.29"),
         ("Hinet (168.95.1.1)", "168.95.1.1"),
         ("系統解析", "local"),
@@ -124,7 +125,8 @@ struct SettingsView: View {
             if state.settings.engineKind == .native || !state.settings.tunMode {
                 Toggle("連線時自動設定系統代理", isOn: state.setting(\.autoSystemProxy))
             }
-            if state.settings.engineKind == .singbox {
+            // TUN 由核心自己接管路由，核心停了就沒有東西可以擋；只有系統代理模式擋得住
+            if state.settings.engineKind == .singbox && !state.settings.tunMode {
                 Toggle(isOn: state.setting(\.killSwitch)) {
                     CaptionedLabel("Kill switch（防洩漏）",
                                    "sing-box 引擎意外停止時保留系統代理以阻擋流量直連外洩；重新連線即可恢復。")

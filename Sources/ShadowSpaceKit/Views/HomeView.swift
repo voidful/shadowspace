@@ -67,24 +67,29 @@ struct HomeView: View {
     }
 
     private var buttonGradient: LinearGradient {
-        let colors: [Color] = state.connectionState == .connected
-            ? [Color.blue, Color.cyan]
-            : [Color(nsColor: .systemGray), Color(nsColor: .darkGray)]
+        let colors: [Color] = state.connectionState != .connected
+            ? [Color(nsColor: .systemGray), Color(nsColor: .darkGray)]
+            : state.serverUnreachable ? [Color.orange, Color.yellow] : [Color.blue, Color.cyan]
         return LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
     }
 
     private var buttonShadow: Color {
-        state.connectionState == .connected ? Color.blue.opacity(0.45) : Color.black.opacity(0.18)
+        guard state.connectionState == .connected else { return Color.black.opacity(0.18) }
+        return (state.serverUnreachable ? Color.orange : Color.blue).opacity(0.45)
     }
 
     private var statusText: some View {
         VStack(spacing: 4) {
-            Text(state.connectionState.label)
+            Text(state.statusTitle)
                 .font(.title3.weight(.semibold))
             if state.isInstallingEngine, let status = state.engineInstallStatus {
                 Text("首次連線需要下載核心引擎：\(status)")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+            } else if state.serverUnreachable {
+                UnreachableHint(outbound: state.selectedOutboundName)
+                    .font(.callout)
+                    .frame(maxWidth: cardMaxWidth)
             } else if state.connectionState == .connected {
                 Text(state.transportStatusSentence)
                     .font(.callout)

@@ -1,0 +1,35 @@
+name: TUN DNS
+
+# 用管理員權限實際開啟 TUN，確認系統的網域查詢會走 VPN、結束後會還原。
+# 這些測試會改動整台機器的網路，所以本機的 make test 會略過它們。
+on:
+  push:
+    paths:
+      - 'Sources/ShadowSpaceKit/Core/EngineManager.swift'
+      - 'Sources/ShadowSpaceKit/Core/SingBoxConfigBuilder.swift'
+      - 'Tests/ShadowSpaceKitTests/TunDNSTests.swift'
+      - 'scripts/fetch-engines.sh'
+      - '.github/workflows/tun.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [macos-26, xcode-27]   # xcode-27 是 macOS 27
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: 下載核心
+        run: ./scripts/fetch-engines.sh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - name: 測試
+        run: scutil --dns | head -20 && swift test --filter TunDNSTests
+        env:
+          SHADOWSPACE_ROOT_TESTS: '1'

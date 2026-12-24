@@ -71,6 +71,18 @@ final class SystemProxyTests: XCTestCase {
         XCTAssertTrue(SystemProxyManager.residualProxyDetected())
     }
 
+    /// 殘留可能在別的網路服務上，例如上次用 USB 網路卡、這次改用 Wi-Fi。
+    func testResidualProxyDetectedOnAnotherService() {
+        SystemProxyManager.runProcess = { _, args in
+            switch args.first {
+            case "-listallnetworkservices": return (0, "An asterisk (*) denotes...\nWi-Fi\nUSB LAN\n")
+            case "-getwebproxy" where args.last == "USB LAN": return (0, "Enabled: Yes\nServer: 127.0.0.1\nPort: 7890\n")
+            default: return (0, "Enabled: No\nServer:\nPort: 0\n")
+            }
+        }
+        XCTAssertTrue(SystemProxyManager.residualProxyDetected())
+    }
+
     func testNoResidualWhenProxyDisabled() {
         SystemProxyManager.runProcess = fakeNetworksetup(
             webProxyLine: "Enabled: No\nServer:\nPort: 0\n")

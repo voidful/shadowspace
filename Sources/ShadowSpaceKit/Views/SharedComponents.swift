@@ -50,6 +50,17 @@ struct ProxyModePicker: View {
     }
 }
 
+/// 核心啟動了、但連不到伺服器時的說明。首頁與選單列共用。
+struct UnreachableHint: View {
+    let outbound: String
+
+    var body: some View {
+        Text("引擎正在執行，但「\(outbound)」沒有回應。若旅館或機場的 Wi-Fi 還沒登入，先切到「直連」，開 http://captive.apple.com 完成登入，再切回原本的模式。登入後仍連不上，到「設定」把「直連 DNS」改成「系統解析」，再重新連線。")
+            .foregroundStyle(.orange)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 /// 「從剪貼簿匯入」按鈕（自動辨識節點/訂閱）。樣式與 help 等情境修飾留呼叫端外掛。
 struct ImportFromClipboardButton: View {
     @ObservedObject var state: AppState

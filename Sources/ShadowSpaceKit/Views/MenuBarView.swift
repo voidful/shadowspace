@@ -4,6 +4,7 @@ import AppKit
 struct MenuBarStatusLabel: View {
     @ObservedObject var state: AppState
     @ObservedObject var traffic: TrafficStatsStore
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         HStack(spacing: 5) {
@@ -15,11 +16,17 @@ struct MenuBarStatusLabel: View {
             }
         }
         .accessibilityLabel(statusText)
+        // 錯誤只顯示在主視窗；平常視窗多半關著，要打開才不會漏看（例如引擎意外停止、流量已不經過 VPN）
+        .onChange(of: state.errorMessage) { _, message in
+            guard message != nil else { return }
+            openWindow(id: "main")
+            NSApp.activate(ignoringOtherApps: true)
+        }
     }
 
     private var symbol: String {
         switch state.connectionState {
-        case .connected: return "paperplane.fill"
+        case .connected: return state.serverUnreachable ? "exclamationmark.triangle.fill" : "paperplane.fill"
         case .connecting, .stopping: return "paperplane.circle"
         case .disconnected: return "paperplane"
         }
@@ -31,8 +38,8 @@ struct MenuBarStatusLabel: View {
     }
 
     private var statusText: String {
-        guard state.connectionState == .connected else {
-            return "ShadowSpace：\(state.connectionState.label)"
+        guard state.connectionState == .connected, !state.serverUnreachable else {
+            return "ShadowSpace：\(state.statusTitle)"
         }
         return "ShadowSpace：已連線，下載 \(traffic.downRate.rateString)，上傳 \(traffic.upRate.rateString)"
     }
@@ -105,7 +112,7 @@ struct MenuBarView: View {
                     .foregroundStyle(statusColor)
                     .font(.title3)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(state.connectionState.label)
+                    Text(state.statusTitle)
                         .font(.headline)
                     Text(statusDetail)
                         .font(.caption)
@@ -114,6 +121,9 @@ struct MenuBarView: View {
                 }
             }
 
+            if state.serverUnreachable {
+                UnreachableHint(outbound: state.selectedOutboundName).font(.caption)
+            }
             if state.connectionState == .connected {
                 HStack(spacing: 12) {
                     Label(traffic.downRate.rateString, systemImage: "arrow.down")
@@ -127,7 +137,7 @@ struct MenuBarView: View {
 
     private var statusIcon: String {
         switch state.connectionState {
-        case .connected: return "checkmark.circle.fill"
+        case .connected: return state.serverUnreachable ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"
         case .connecting, .stopping: return "clock.arrow.circlepath"
         case .disconnected: return "circle"
         }
@@ -135,7 +145,7 @@ struct MenuBarView: View {
 
     private var statusColor: Color {
         switch state.connectionState {
-        case .connected: return .green
+        case .connected: return state.serverUnreachable ? .orange : .green
         case .connecting, .stopping: return .orange
         case .disconnected: return .secondary
         }
@@ -144,6 +154,7 @@ struct MenuBarView: View {
     private var statusDetail: String {
         switch state.connectionState {
         case .connected:
+            guard state.mode != .direct else { return String(localized: "直連中，流量不經過 VPN") }
             return "\(state.transportDescription) · \(state.selectedOutboundName) · \(state.mode.displayName)"
         case .connecting:
             return "正在啟動代理服務"

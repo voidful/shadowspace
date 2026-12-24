@@ -23,10 +23,10 @@ struct ClashAPIClient {
         tag.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? tag
     }
 
-    /// 等待 API 起來（引擎啟動完成的訊號）
-    func waitReady(timeout: TimeInterval = 8) async -> Bool {
+    /// 等待 API 起來（引擎啟動完成的訊號）。WireGuard 節點的網域查不到時，核心要 10 秒才會啟動完成。
+    func waitReady(timeout: TimeInterval = 15) async -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
+        while Date() < deadline, !Task.isCancelled {
             if let (_, resp) = try? await URLSession.shared.data(for: request("/version")),
                (resp as? HTTPURLResponse)?.statusCode == 200 {
                 return true

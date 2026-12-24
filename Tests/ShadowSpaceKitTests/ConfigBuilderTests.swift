@@ -234,9 +234,9 @@ final class ConfigBuilderTests: XCTestCase {
 
     func testDoHRemoteDNS() {
         let dict = SingBoxConfigBuilder.dnsServerDict(
-            tag: "dns-remote", spec: "https://dns.google/dns-query", detour: "PROXY")
+            tag: "dns-remote", spec: "https://dns.example/dns-query", detour: "PROXY")
         XCTAssertEqual(dict["type"] as? String, "https")
-        XCTAssertEqual(dict["server"] as? String, "dns.google")
+        XCTAssertEqual(dict["server"] as? String, "dns.example")
         XCTAssertEqual(dict["detour"] as? String, "PROXY")
         XCTAssertNil(dict["path"]) // /dns-query 是預設路徑，不需要寫
 
@@ -248,12 +248,95 @@ final class ConfigBuilderTests: XCTestCase {
         XCTAssertEqual(dot["server"] as? String, "9.9.9.9")
 
         let doh3 = SingBoxConfigBuilder.dnsServerDict(
-            tag: "h3", spec: "h3://dns.google/dns-query", detour: "PROXY",
+            tag: "h3", spec: "h3://dns.example/dns-query", detour: "PROXY",
             domainResolver: "dns-bootstrap")
         XCTAssertEqual(doh3["type"] as? String, "h3")
-        XCTAssertEqual(doh3["server"] as? String, "dns.google")
+        XCTAssertEqual(doh3["server"] as? String, "dns.example")
         XCTAssertEqual(doh3["detour"] as? String, "PROXY")
         XCTAssertEqual(doh3["domain_resolver"] as? String, "dns-bootstrap")
+    }
+
+    /// 當地 DNS 可能回假答案，常用的加密 DNS 不能先靠它查位址。
+    func testWellKnownEncryptedDNSNeverAsksLocalDNS() throws {
+        for (spec, address, host) in [("https://dns.google/dns-query", "8.8.8.8", "dns.google"),
+                                      ("h3://cloudflare-dns.com/dns-query", "1.1.1.1", "cloudflare-dns.com"),
+                                      ("tls://dns.google", "8.8.8.8", "dns.google")] {
+            let dict = SingBoxConfigBuilder.dnsServerDict(
+                tag: "dns-remote", spec: spec, detour: "PROXY", domainResolver: "dns-bootstrap")
+            XCTAssertEqual(dict["server"] as? String, address, spec)
+            XCTAssertEqual((dict["tls"] as? [String: Any])?["server_name"] as? String, host, spec)
+            XCTAssertNil(dict["domain_resolver"], spec)
+        }
+    }
+
+    /// 中國公共 DNS 的 DoH 收到後量子金鑰交換會斷線；經節點的 DoH 不受影響，維持核心預設。
+    func testDirectDoHAvoidsPostQuantumKeyExchange() {
+        func curves(_ spec: String, detour: String?) -> [String]? {
+            let dict = SingBoxConfigBuilder.dnsServerDict(tag: "d", spec: spec, detour: detour)
+            return (dict["tls"] as? [String: Any])?["curve_preferences"] as? [String]
+        }
+        XCTAssertEqual(curves("https://223.5.5.5/dns-query", detour: nil), ["X25519", "P256"])
+        XCTAssertNil(curves("https://dns.google/dns-query", detour: "PROXY"))
+        XCTAssertNil(curves("223.5.5.5", detour: nil))
+    }
+
+    /// 核心的 check 對這裡的拼字錯誤不會報錯，所以逐一固定；實際效果見 UnreliableNetworkTests。
+    func testNodeAddressSurvivesUnreliableDNS() throws {
+        var settings = AppSettings()
+        settings.chinaDirect = true
+        let config = SingBoxConfigBuilder.build(nodes: [makeNode(name: "n")], selectedID: nil, settings: settings, mode: .global).json
+        let resolver = (config["route"] as? [String: Any])?["default_domain_resolver"] as? [String: Any]
+        XCTAssertEqual(resolver as NSDictionary?, ["server": "dns-direct", "rewrite_ttl": 30])
+        let dns = try XCTUnwrap(config["dns"] as? [String: Any])
+        XCTAssertEqual(dns["optimistic"] as? NSDictionary, ["enabled": true, "timeout": "7d"])
+        XCTAssertEqual(dns["timeout"] as? String, "5s")
+        let cache = (config["experimental"] as? [String: Any])?["cache_file"] as? NSDictionary
+        XCTAssertEqual(cache, ["enabled": true, "store_dns": true])
+        // 一般網站的查詢不可先用過期的位址
+        for rule in try XCTUnwrap(dns["rules"] as? [[String: Any]]) where rule["server"] != nil {
+            XCTAssertEqual(rule["disable_optimistic_cache"] as? Bool, true, "\(rule)")
+        }
+    }
+
+    func testIdleConnectionsAreKeptAlive() {
+        var node = makeNode(name: "n")
+        XCTAssertEqual(SingBoxConfigBuilder.outbound(for: node, tag: "n")["tcp_keep_alive"] as? String, "45s")
+        XCTAssertNil(SingBoxConfigBuilder.outbound(for: node, tag: "n", detour: "relay")["tcp_keep_alive"])
+        node.proto = .hysteria2   // 走 UDP，自己會保持連線
+        XCTAssertNil(SingBoxConfigBuilder.outbound(for: node, tag: "n")["tcp_keep_alive"])
+    }
+
+    /// QUIC 只在 TUN 模式、而且選用的節點走 TCP 時才拒絕；規則必須排在 sniff 之前。
+    func testQUICIsRejectedOnlyForTCPNodes() throws {
+        let tcp = makeNode(name: "tcp"), tcp2 = makeNode(name: "tcp2")
+        var udp = makeNode(name: "udp")
+        udp.proto = .hysteria2
+        let tcpOnly = ProxyGroup(name: "tcp only", type: .urltest, memberNodeIDs: [tcp.id, tcp2.id])
+        let mixed = ProxyGroup(name: "mixed", type: .urltest, memberNodeIDs: [tcp.id, udp.id])
+        func firstActions(_ selected: UUID, tun: Bool = true) throws -> [String?] {
+            var settings = AppSettings()
+            settings.tunMode = tun
+            let config = SingBoxConfigBuilder.build(nodes: [udp, tcp, tcp2], selectedID: selected, settings: settings,
+                                                    mode: .global, groups: [mixed, tcpOnly]).json
+            let rules = try XCTUnwrap((config["route"] as? [String: Any])?["rules"] as? [[String: Any]])
+            return rules.prefix(2).map { $0["action"] as? String }
+        }
+        XCTAssertEqual(try firstActions(tcp.id), ["reject", "sniff"])
+        XCTAssertEqual(try firstActions(tcpOnly.id), ["reject", "sniff"])
+        XCTAssertEqual(try firstActions(udp.id).first, "sniff")
+        XCTAssertEqual(try firstActions(mixed.id).first, "sniff")
+        XCTAssertEqual(try firstActions(tcp.id, tun: false).first, "sniff")
+    }
+
+    /// 區網若剛好涵蓋 TUN 的位址，系統會把 DNS 查詢送往區網。
+    func testTunAddressCannotCollideWithLAN() throws {
+        var settings = AppSettings()
+        settings.tunMode = true
+        let inbounds = SingBoxConfigBuilder.build(nodes: [makeNode(name: "n")], selectedID: nil, settings: settings, mode: .global)
+            .json["inbounds"] as? [[String: Any]]
+        XCTAssertEqual(inbounds?.first?["address"] as? [String], ["198.19.0.1/30", "fdfe:dcba:9876::1/126"])
+        XCTAssertEqual(SingBoxConfigBuilder.tunDNS, "198.19.0.2")
+        XCTAssertTrue(EngineManager.helperScript.contains("ServerAddresses * 198.19.0.2"))
     }
 
     func testTailscaleAndMagicDNSConfig() {

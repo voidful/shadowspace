@@ -121,7 +121,9 @@ AmneziaWG（`vpn://`）請用 AmneziaVPN。MTProto（`tg://proxy`）是 Telegram
 
 GitHub DMG 的原生引擎開啟本機 HTTP／SOCKS 代理。開啟「連線時自動設定系統代理」後，使用 macOS 系統代理的 App 會走這個入口。這個模式不會安裝 NetworkExtension 或新增 VPN 設定。
 
-若要讓終端機等不使用系統代理的 App 也能分流，可在「設定 → 引擎」點選「切換至 sing-box 並啟用 TUN」。回到首頁連線，並依 macOS 提示完成管理員授權。TUN 會建立虛擬網卡，在 macOS 的 VPN 清單中不會新增設定。
+若要讓終端機等不使用系統代理的 App 也能分流，可在「設定 → 引擎」點選「切換至 sing-box 並啟用 TUN」。回到首頁連線，並依 macOS 提示完成管理員授權。TUN 會建立虛擬網卡，在 macOS 的 VPN 清單中不會新增設定。全域模式下，網站的網域查詢也會改走 VPN（規則模式只有中國網站仍問直連 DNS），中斷後自動還原；路由器自訂的區網名稱（例如 `nas.lan`）這時會查不到，請改用 IP 位址。
+
+旅館、機場的 Wi-Fi 需要登入時，先切到「直連」，開 <http://captive.apple.com> 完成登入，再切回原本的模式。登入後仍連不上，到「設定」把「直連 DNS」改成「系統解析」，再重新連線。
 
 App Store 建置使用 Apple NetworkExtension 透明代理。該建置需以對應的 entitlement 簽署，首次連線時請允許 macOS 加入 ShadowSpace 的代理設定。
 

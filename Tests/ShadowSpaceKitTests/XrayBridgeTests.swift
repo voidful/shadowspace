@@ -296,9 +296,23 @@ final class XrayBridgeTests: XCTestCase {
     private static let body = Data(repeating: 0x61, count: 1 << 20)
 
     /// 假的目標網站：TCP 回 1 MiB 的 HTTP 回應，UDP 原樣送回。
+    /// 剛挑好的埠偶爾會被其他程式搶走，所以確定兩個都開始監聽才回傳，否則換一個。
     private func startTarget() throws -> Int {
-        let port = try LoopbackPorts.allocate(1)[0]
-        for parameters in [NWParameters.tcp, .udp] {
+        for _ in 0..<5 {
+            let port = try LoopbackPorts.allocate(1)[0]
+            let started = try startTargetListeners(port)
+            listeners += started
+            let deadline = Date().addingTimeInterval(3)
+            while Date() < deadline {
+                if started.allSatisfy({ $0.state == .ready }) { return port }
+                usleep(20_000)
+            }
+        }
+        throw EngineManager.EngineError.startFailed("假的目標網站無法啟動")
+    }
+
+    private func startTargetListeners(_ port: Int) throws -> [NWListener] {
+        try [NWParameters.tcp, .udp].map { parameters in
             parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: UInt16(port))!)
             let listener = try NWListener(using: parameters)
             let isTCP = parameters.defaultProtocolStack.transportProtocol is NWProtocolTCP.Options
@@ -320,9 +334,8 @@ final class XrayBridgeTests: XCTestCase {
                 }
             }
             listener.start(queue: .global())
-            listeners.append(listener)
+            return listener
         }
-        return port
     }
 
     private func startServer(_ xray: URL, inbounds: [[String: Any]], target: Int) throws {

@@ -96,6 +96,7 @@ final class EngineManager {
     private let logDeliveryQueue = DispatchQueue(label: "shadowspace.engine.log-delivery")
     private var pendingLogs: [String] = []
     private var logFlushScheduled = false
+    private let watchQueue = DispatchQueue(label: "shadowspace.engine.watch")   // 存活監看與日誌追蹤共用
 
     var isRunning: Bool {
         switch runMode {
@@ -183,7 +184,7 @@ final class EngineManager {
         let bin = try prepare(configData: configData)
         try startXray(xray)
         do {
-            process = try launch(bin, ["run", "-c", Self.configURL.path, "-D", Self.workDir.path])
+            process = try launch(bin, ["run", "-c", Self.configURL.path, "-D", Self.workDir.path, "--disable-color"])
         } catch {
             stopXray()
             throw error
@@ -203,9 +204,14 @@ final class EngineManager {
         proc.standardOutput = pipe
         proc.standardError = pipe
         var buffer = Data()
+        let outputEnded = DispatchSemaphore(value: 0)
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard !data.isEmpty else { return }
+            guard !data.isEmpty else {
+                handle.readabilityHandler = nil
+                outputEnded.signal()
+                return
+            }
             buffer.append(data)
             var lines: [String] = []
             while let nl = buffer.firstIndex(of: 0x0A) {
@@ -219,9 +225,11 @@ final class EngineManager {
         }
         setLive(proc, true)
         proc.terminationHandler = { [weak self] p in
+            // 等最後的輸出讀完再停止讀取：結束的原因通常就在最後一行
+            _ = outputEnded.wait(timeout: .now() + 2)
             pipe.fileHandleForReading.readabilityHandler = nil
             guard let self, self.setLive(p, false) else { return }
-            self.onUnexpectedExit?(p.terminationStatus)
+            self.reportUnexpectedExit(p.terminationStatus)
         }
         do {
             try proc.run()
@@ -368,16 +376,40 @@ final class EngineManager {
         startLogTail()
     }
 
-    /// 共用前置：找引擎、寫設定檔、跑 sing-box check 取得明確錯誤
+    /// 共用前置：找引擎、寫設定檔（設定須先通過 disableUnsupportedNodes 的檢查）
     private func prepare(configData: Data) throws -> URL {
         guard let bin = Self.findBinary() else { throw EngineError.binaryNotFound }
-        try RuleSetSeed.writeEmptyFiles()
         try configData.write(to: Self.configURL)
-        let (checkStatus, checkOutput) = Self.runProcess(bin, ["check", "-c", Self.configURL.path])
-        guard checkStatus == 0 else {
-            throw EngineError.checkFailed(checkOutput.trimmingCharacters(in: .whitespacesAndNewlines))
-        }
         return bin
+    }
+
+    /// 逐一停用 sing-box 不接受的節點，直到設定可以載入。
+    /// sing-box 只要有一個節點格式錯誤就會拒絕整份設定，不能讓一個壞節點拖垮其他節點。
+    /// 回傳「節點 tag → 錯誤原因」；不是節點造成的錯誤直接丟出。
+    static func disableUnsupportedNodes(in config: inout [String: Any], nodeTags: Set<String>,
+                                        binary: URL) throws -> [String: String] {
+        try RuleSetSeed.writeEmptyFiles()
+        // 金鑰長度不對時 check 不會發現，啟動時才讓整個核心結束
+        var rejected = SingBoxConfigBuilder.disableBrokenWireGuard(in: &config, nodeTags: nodeTags)
+        while true {
+            let data = try SingBoxConfigBuilder.jsonData(config)
+            let (status, output) = runProcess(binary, ["check", "-c", "stdin", "--disable-color"], stdin: data)
+            if status == 0 { return rejected }
+            // 例：「FATAL[0000] initialize outbound[3]: unsupported flow: …」；後面可能還有附帶的內容（例如憑證）
+            let lines = output.split(whereSeparator: \.isNewline)
+            let message = (lines.last { $0.hasPrefix("FATAL") } ?? lines.last).map(String.init) ?? "sing-box 無法載入設定"
+            guard let bad = SingBoxConfigBuilder.disableNode(blamedBy: message, in: &config, nodeTags: nodeTags),
+                  rejected.updateValue(bad.reason, forKey: bad.tag) == nil else {
+                throw EngineError.checkFailed(message)
+            }
+        }
+    }
+
+    /// 防火牆開著「阻擋所有傳入連線」。TUN 的 system / mixed 堆疊會讓連線以「傳入」的方式交給核心，會被它擋掉。
+    static func firewallBlocksIncoming() -> Bool {
+        // 開啟時是「… all non-essential incoming connections」，關閉時是「… disabled」
+        runProcess(URL(fileURLWithPath: "/usr/libexec/ApplicationFirewall/socketfilterfw"), ["--getblockall"])
+            .1.contains("non-essential")
     }
 
     // MARK: - 停止
@@ -409,14 +441,13 @@ final class EngineManager {
     // MARK: - 特權模式：存活監看與日誌追蹤
 
     private func startWatch(pid: Int32) {
-        let timer = DispatchSource.makeTimerSource(queue: .global())
+        let timer = DispatchSource.makeTimerSource(queue: watchQueue)
         timer.schedule(deadline: .now() + 2, repeating: 2)
         timer.setEventHandler { [weak self] in
-            guard let self else { return }
-            if !self.processAlive(pid) {
-                self.stopWatch()
-                self.onUnexpectedExit?(-1)
-            }
+            guard let self, !self.processAlive(pid) else { return }
+            self.stopWatch()
+            self.readLogTail()
+            self.reportUnexpectedExit(-1)
         }
         timer.resume()
         watchTimer = timer
@@ -429,23 +460,22 @@ final class EngineManager {
 
     private func startLogTail() {
         logTailOffset = 0
-        let timer = DispatchSource.makeTimerSource(queue: .global())
+        let timer = DispatchSource.makeTimerSource(queue: watchQueue)
         timer.schedule(deadline: .now() + 0.5, repeating: 0.5)
-        timer.setEventHandler { [weak self] in
-            guard let self,
-                  let handle = try? FileHandle(forReadingFrom: Self.privilegedLogURL) else { return }
-            defer { try? handle.close() }
-            try? handle.seek(toOffset: self.logTailOffset)
-            guard let data = try? handle.readToEnd(), !data.isEmpty else { return }
-            self.logTailOffset += UInt64(data.count)
-            guard let text = String(data: data, encoding: .utf8) else { return }
-            let lines = text.split(whereSeparator: \.isNewline)
-                .filter { !$0.isEmpty }
-                .map(String.init)
-            if !lines.isEmpty { self.enqueueLogs(lines) }
-        }
+        timer.setEventHandler { [weak self] in self?.readLogTail() }
         timer.resume()
         logTailTimer = timer
+    }
+
+    /// 讀取 root 引擎新寫入的日誌。只在 watchQueue 上呼叫。
+    private func readLogTail() {
+        guard let handle = try? FileHandle(forReadingFrom: Self.privilegedLogURL) else { return }
+        defer { try? handle.close() }
+        try? handle.seek(toOffset: logTailOffset)
+        guard let data = try? handle.readToEnd(), !data.isEmpty else { return }
+        logTailOffset += UInt64(data.count)
+        guard let text = String(data: data, encoding: .utf8) else { return }
+        enqueueLogs(text.split(whereSeparator: \.isNewline).map(String.init))
     }
 
     private func stopLogTail() {
@@ -463,32 +493,67 @@ final class EngineManager {
             guard !self.logFlushScheduled else { return }
             self.logFlushScheduled = true
             self.logDeliveryQueue.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self] in
-                guard let self else { return }
-                let batch = self.pendingLogs
-                self.pendingLogs.removeAll(keepingCapacity: true)
-                self.logFlushScheduled = false
-                if !batch.isEmpty { self.onLog?(batch) }
+                self?.deliverPendingLogs()
             }
+        }
+    }
+
+    /// 只在 logDeliveryQueue 上呼叫。
+    private func deliverPendingLogs() {
+        let batch = pendingLogs
+        pendingLogs.removeAll(keepingCapacity: true)
+        logFlushScheduled = false
+        if !batch.isEmpty { onLog?(batch) }
+    }
+
+    /// 先交出所有日誌再通知，收到通知時才看得到結束的原因。
+    private func reportUnexpectedExit(_ status: Int32) {
+        logDeliveryQueue.async { [weak self] in
+            self?.deliverPendingLogs()
+            self?.onUnexpectedExit?(status)
         }
     }
 
     /// root 端腳本：啟動引擎、寫 PID，看門狗盯著哨兵檔與 App 本體，
     /// 任一消失就收掉引擎（App 閃退也不會留下 root 程序）
-    private static let helperScript = """
+    ///
+    /// sing-box 的 macOS 命令列版不會接管系統 DNS，而系統 DNS 通常是區網裡的路由器，查詢會直接走區網、
+    /// 繞過 TUN。所以 TUN 建立後要把系統 DNS 指到 TUN 內的位址。這筆設定以 temporary 寫入，
+    /// scutil 一結束就由系統移除，閃退或被強制終止也不會留下失效的 DNS。
+    static let helperScript = """
     #!/bin/sh
     BIN="$1"; CFG="$2"; DIR="$3"; SEN="$4"; LOG="$5"; APP="$6"
     mkdir -p "$DIR"
-    "$BIN" run -c "$CFG" -D "$DIR" >> "$LOG" 2>&1 &
+    "$BIN" run -c "$CFG" -D "$DIR" --disable-color >> "$LOG" 2>&1 &
     SB=$!
     echo "$SB" > "$DIR/engine.pid"
+    wanted() { [ -f "$SEN" ] && kill -0 "$APP" 2>/dev/null && kill -0 "$SB" 2>/dev/null; }
+    tunneled() { /sbin/route -n get \(SingBoxConfigBuilder.tunDNS) | /usr/bin/grep -q 'interface: utun'; }
+    flush() { /usr/bin/dscacheutil -flushcache; /usr/bin/killall -HUP mDNSResponder; }
+    add_dns() { echo 'add State:/Network/Service/ShadowSpace/DNS temporary'; }
     (
-      while [ -f "$SEN" ] && kill -0 "$APP" 2>/dev/null && kill -0 "$SB" 2>/dev/null; do
-        sleep 1
-      done
+      while wanted; do sleep 1; done
       kill "$SB" 2>/dev/null
       sleep 1
       kill -9 "$SB" 2>/dev/null
-      rm -f "$DIR/engine.pid"
+    ) >/dev/null 2>&1 &
+    (
+      # 外層迴圈：scutil 萬一被終止，重新接管一次
+      while wanted; do
+        {
+          while wanted && ! tunneled; do sleep 0.2; done
+          echo 'd.init'
+          echo 'd.add ServerAddresses * \(SingBoxConfigBuilder.tunDNS)'
+          echo 'd.add SupplementalMatchDomains * ""'
+          echo 'd.add SupplementalMatchDomainsNoSearch # 1'
+          echo 'd.add SearchOrder # 1'
+          # 清快取另外執行，而且不能接著 scutil 的輸入：它若卡住，DNS 就不會還原
+          { sleep 1; flush; } >/dev/null &
+          # 每秒補寫一次：已存在時只會失敗，被其他程式移除時會補回
+          while wanted && add_dns; do sleep 1; done
+        } | /usr/sbin/scutil
+      done
+      flush
     ) >/dev/null 2>&1 &
     exit 0
     """
@@ -568,9 +633,23 @@ enum LoopbackPorts {
         return ports
     }
 
-    private static func bindLoopback(_ type: Int32, port: UInt16) -> (fd: Int32, port: UInt16) {
+    /// 核心能不能在這個 TCP 埠上監聽。TUN 模式的核心以 root 執行，它用過的埠在結束後約一分鐘內，
+    /// 一般使用者的程式都不能使用；其他程式占用時也一樣。
+    static func isFree(_ port: Int) -> Bool {
+        guard let port = UInt16(exactly: port), port > 0 else { return false }
+        let (fd, _) = bindLoopback(SOCK_STREAM, port: port, reuseAddress: true)   // 核心監聽時也會設定
+        guard fd >= 0 else { return false }
+        close(fd)
+        return true
+    }
+
+    private static func bindLoopback(_ type: Int32, port: UInt16, reuseAddress: Bool = false) -> (fd: Int32, port: UInt16) {
         let fd = socket(AF_INET, type, 0)
         guard fd >= 0 else { return (-1, 0) }
+        if reuseAddress {
+            var on: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, socklen_t(MemoryLayout<Int32>.size))
+        }
         var address = sockaddr_in()
         address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         address.sin_family = sa_family_t(AF_INET)

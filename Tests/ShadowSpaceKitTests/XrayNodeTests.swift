@@ -233,14 +233,19 @@ final class XrayNodeTests: XCTestCase {
         XCTAssertNil(outbounds["chained"]?["detour"])
         XCTAssertEqual(outbounds["rejected"]?["server_port"] as? Int, 1)
 
-        // Xray 對外連線的規則要排在 sniff 與所有分流規則之前
+        // Xray 對外連線的規則要排在拒絕 QUIC、sniff 與所有分流規則之前（Xray 節點自己可能就用 UDP 443）
         let rules = try XCTUnwrap((json["route"] as? [String: Any])?["rules"] as? [[String: Any]])
         XCTAssertEqual(rules[0]["auth_user"] as? [String], [chained.id.uuidString])
         XCTAssertEqual(rules[0]["outbound"] as? String, "relay")
-        XCTAssertEqual(rules[1]["inbound"] as? [String], ["xray-egress"])
-        XCTAssertEqual(rules[1]["outbound"] as? String, "DIRECT")
-        XCTAssertEqual(rules[2]["process_path"] as? [String], ["/x/xray"])
-        XCTAssertEqual(rules[3]["action"] as? String, "sniff")
+        XCTAssertEqual(rules[1...2].map { $0["inbound"] as? [String] }, [["xray-egress"], ["xray-egress"]])
+        XCTAssertEqual(rules[1]["action"] as? String, "resolve")   // 節點位址查不到時要能沿用上次的結果
+        XCTAssertNil(rules[1]["disable_optimistic_cache"])
+        XCTAssertEqual(rules[2]["outbound"] as? String, "DIRECT")
+        XCTAssertEqual(rules[3]["process_path"] as? [String], ["/x/xray"])
+        XCTAssertEqual(rules[4...5].map { $0["action"] as? String }, ["reject", "sniff"])
+        // 直連的網站則一定要用新查到的位址
+        let resolver = outbounds["DIRECT"]?["domain_resolver"] as? [String: Any]
+        XCTAssertEqual(resolver?["disable_optimistic_cache"] as? Bool, true)
 
         let egress = try XCTUnwrap((json["inbounds"] as? [[String: Any]])?.first { $0["tag"] as? String == "xray-egress" })
         XCTAssertEqual(egress["listen"] as? String, "127.0.0.1")
@@ -273,5 +278,23 @@ final class XrayNodeTests: XCTestCase {
         let ports = try LoopbackPorts.allocate(20)
         XCTAssertEqual(Set(ports).count, 20)
         XCTAssertEqual(Set(try LoopbackPorts.allocate(20)).count, 20)
+    }
+
+    func testBusyPortIsNotFree() throws {
+        let port = try LoopbackPorts.allocate(1)[0]
+        XCTAssertTrue(LoopbackPorts.isFree(port))
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        defer { close(fd) }
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = UInt16(port).bigEndian
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        }
+        XCTAssertEqual(bound, 0)
+        XCTAssertEqual(listen(fd, 1), 0)
+        XCTAssertFalse(LoopbackPorts.isFree(port))
+        XCTAssertFalse(LoopbackPorts.isFree(70_000))
     }
 }

@@ -95,8 +95,7 @@ enum SystemProxyManager {
 
     /// 是否有服務仍掛著「啟用中的本機代理」（= 上次非正常結束殘留）。啟動校正時用。
     static func residualProxyDetected() -> Bool {
-        let services = primaryServiceName().map { [$0] } ?? activeServices()
-        for service in services {
+        for service in allServiceNames() {   // 殘留的不一定是目前這個網路服務
             for flag in ["-getwebproxy", "-getsecurewebproxy", "-getsocksfirewallproxy"] {
                 let s = proxyState(service, getFlag: flag)
                 if s.enabled && isLoopback(s.server) { return true }

@@ -28,7 +28,8 @@ fetch() {
   release="latest"
   [ -z "$version" ] || release="tags/v${version}"
   echo "==> 查詢 ${name} 版本（${release}）…"
-  curl -fsSL -o "$TMP/$name.json" "https://api.github.com/repos/${repo}/releases/${release}"
+  curl -fsSL ${GITHUB_TOKEN:+-H "Authorization: Bearer $GITHUB_TOKEN"} \
+    -o "$TMP/$name.json" "https://api.github.com/repos/${repo}/releases/${release}"
   read -r url digest <<< "$(python3 -I -c "$PICK_ASSET" "$TMP/$name.json" "$suffix")"
 
   echo "==> 下載 ${url}"

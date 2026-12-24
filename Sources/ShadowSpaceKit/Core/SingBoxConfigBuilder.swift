@@ -17,6 +17,11 @@ enum SingBoxConfigBuilder {
     static let selectorTag = "PROXY"
     static let autoTag = "AUTO"
     static let directTag = "DIRECT"
+    /// TUN 介面的位址，以及同網段內由 sing-box 攔截並回答 DNS 的位址（sing-box 預設取介面位址的下一個）。
+    /// 刻意不用私有網段：所在區網若剛好涵蓋這個位址，流量會送往區網而不是 TUN。
+    /// 198.18.0.0/15 保留給網路測試、區網不會用；避開 198.18.x 是因為 Clash 系列預設用它。
+    static let tunAddress = "198.19.0.1"
+    static let tunDNS = "198.19.0.2"
     static let tailscaleTag = "TAILSCALE"
     static let xrayEgressTag = "xray-egress"
 
@@ -31,7 +36,8 @@ enum SingBoxConfigBuilder {
                       mode: ProxyMode,
                       groups: [ProxyGroup] = [],
                       rules userRules: [UserRule] = [],
-                      xray: XrayBridge? = nil) -> BuildResult {
+                      xray: XrayBridge? = nil,
+                      tunStack: String = "mixed") -> BuildResult {
 
         // --- 唯一化 outbound tag ---
         var usedTags: Set<String> = [selectorTag, autoTag, directTag, tailscaleTag]
@@ -116,7 +122,9 @@ enum SingBoxConfigBuilder {
         if settings.tailscaleEnabled {
             endpoints.append(tailscaleEndpoint(settings: settings))
         }
-        outbounds.append(["type": "direct", "tag": directTag])
+        // 直連的網站每次都查新位址；沿用過期的結果只適合節點
+        outbounds.append(["type": "direct", "tag": directTag,
+                          "domain_resolver": ["server": "dns-direct", "disable_optimistic_cache": true]])
 
         // --- 路由規則 ---
         // 順序：sniff → (TUN: DNS 劫持) → 私有 IP 直連 → 廣告阻擋（所有模式）
@@ -129,10 +137,26 @@ enum SingBoxConfigBuilder {
                 routeRules.append(["inbound": [xrayEgressTag], "auth_user": [XrayBridge.egressUser(for: node)],
                                    "outbound": relay])
             }
+            // 這裡連的是節點，位址要能沿用上次的結果（同 default_domain_resolver）
+            routeRules.append(["inbound": [xrayEgressTag], "action": "resolve", "server": "dns-direct", "rewrite_ttl": 30])
             routeRules.append(["inbound": [xrayEgressTag], "outbound": directTag])
             if settings.tunMode, let path = xray.binaryPath {
                 routeRules.append(["process_path": [path], "outbound": directTag])
             }
+        }
+        // 群組看全部成員，因為自動群組會自己換節點
+        let chosenNodes = validGroups.first { tagByGroupID[$0.id] == defaultTag }
+            .map { group in nodes.filter { group.memberNodeIDs.contains($0.id) } }
+            ?? nodes.filter { tagByNodeID[$0.id] == defaultTag }
+        if settings.tunMode, !chosenNodes.contains(where: \.runsOverUDP) {
+            // 瀏覽器的 QUIC 包進 TCP 節點，遇到掉包會兩層互相拖慢；直接拒絕，瀏覽器會改用 TCP。
+            // 要排在 sniff 之前，系統才會收到「連不到」的回覆而立刻改用；之後才拒絕只會讓它等到逾時。
+            // 只看連線當下的選擇：之後改選 UDP 節點，網站照樣能用 TCP 開。
+            routeRules.append([
+                "type": "logical", "mode": "and",
+                "rules": [["network": "udp", "port": 443], ["clash_mode": "Direct", "invert": true]],
+                "action": "reject", "no_drop": true,
+            ])
         }
         routeRules.append(["action": "sniff"])
         if settings.tunMode {
@@ -164,6 +188,9 @@ enum SingBoxConfigBuilder {
         }
 
         routeRules.append(["clash_mode": "Global", "outbound": selectorTag])
+        // 理由同下方的 DNS 規則
+        routeRules.append(["clash_mode": "Direct", "action": "resolve", "server": "dns-bootstrap",
+                           "disable_optimistic_cache": true, "rewrite_ttl": 1])
         routeRules.append(["clash_mode": "Direct", "outbound": directTag])
 
         var urlRuleSetIndex = 0
@@ -200,7 +227,9 @@ enum SingBoxConfigBuilder {
         var route: [String: Any] = [
             "rules": routeRules,
             "final": selectorTag,
-            "default_domain_resolver": "dns-direct",
+            // 節點網域的查詢結果只信 30 秒：旅館登入頁回過的假位址、家用線路換過的 IP 都能很快更新
+            // （過期時先沿用舊位址、背景重查，見下方 optimistic，不會讓連線等待）
+            "default_domain_resolver": ["server": "dns-direct", "rewrite_ttl": 30],
         ]
         if !ruleSets.isEmpty {
             route["rule_set"] = ruleSets.keys.sorted().map { ruleSets[$0]! }
@@ -219,16 +248,22 @@ enum SingBoxConfigBuilder {
                 "server": "dns-tailscale",
             ])
         }
-        dnsRules.append(contentsOf: [
-            ["clash_mode": "Direct", "server": "dns-direct"],
-            ["clash_mode": "Global", "server": "dns-remote"],
-        ])
+        // 只有節點網域可以先用過期的位址；一般查詢停用，免得網站換了位址還先拿到舊的
+        func lookup(_ match: [String: Any], server: String) -> [String: Any] {
+            match.merging(["server": server, "disable_optimistic_cache": true]) { $1 }
+        }
+        // 直連等於沒開 VPN，要用當地網路自己的 DNS：旅館 Wi-Fi 的登入頁常常只有它查得到。
+        // TTL 設成 1 秒，登入前的答案才不會留到登入後。
+        dnsRules.append(lookup(["clash_mode": "Direct", "rewrite_ttl": 1], server: "dns-bootstrap"))
+        dnsRules.append(lookup(["clash_mode": "Global"], server: "dns-remote"))
         if settings.adBlock {
             dnsRules.append(["rule_set": "geosite-category-ads-all", "action": "reject"])
         }
         if settings.chinaDirect {
-            dnsRules.append(["rule_set": "geosite-cn", "server": "dns-direct"])
+            dnsRules.append(lookup(["rule_set": "geosite-cn"], server: "dns-direct"))
         }
+        // 核心只認得規則裡出現過的模式；少了這條，從全域或直連切到「規則」會沒有作用
+        dnsRules.append(lookup(["clash_mode": "Rule"], server: "dns-remote"))
         var dnsServers: [[String: Any]] = [
             // 加密 DNS 使用網域時先靠系統 resolver 找到 DNS 主機，避免 dns-direct 自我解析循環。
             ["type": "local", "tag": "dns-bootstrap"],
@@ -250,6 +285,10 @@ enum SingBoxConfigBuilder {
             "rules": dnsRules,
             "final": "dns-remote",
             "strategy": "prefer_ipv4",
+            // UDP 查詢掉了不會重送，預設要等 10 秒
+            "timeout": "5s",
+            // 當地 DNS 掉包或被擋時，沿用上次查到的節點位址，不讓所有連線一起卡住
+            "optimistic": ["enabled": true, "timeout": "7d"],
         ]
 
         // --- inbounds ---
@@ -259,10 +298,10 @@ enum SingBoxConfigBuilder {
             inbounds.append([
                 "type": "tun",
                 "tag": "tun-in",
-                "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+                "address": ["\(tunAddress)/30", "fdfe:dcba:9876::1/126"],
                 "auto_route": true,
                 "strict_route": false,
-                "stack": "mixed",
+                "stack": tunStack,
             ])
         }
         inbounds.append([
@@ -294,7 +333,7 @@ enum SingBoxConfigBuilder {
                     "secret": settings.apiSecret,
                     "default_mode": mode.clashMode,
                 ],
-                "cache_file": ["enabled": true],
+                "cache_file": ["enabled": true, "store_dns": true],
             ],
         ]
         if !endpoints.isEmpty {
@@ -361,6 +400,10 @@ enum SingBoxConfigBuilder {
 
     // MARK: - DNS server 規格
 
+    /// 常用加密 DNS 的固定位址。先用當地 DNS 查 DNS 主機的位址，在會竄改 DNS 的網路上會查到假的，
+    /// 之後所有查詢都會失敗；所以直接連 IP，憑證仍照主機名稱驗證。
+    private static let dnsHostAddresses = ["dns.google": "8.8.8.8", "cloudflare-dns.com": "1.1.1.1"]
+
     /// spec 支援："local"（系統解析）、IP（UDP）、https://（DoH）、h3://（DoH3）、tls://（DoT）
     static func dnsServerDict(tag: String, spec: String, detour: String?,
                               domainResolver: String? = nil) -> [String: Any] {
@@ -383,11 +426,19 @@ enum SingBoxConfigBuilder {
             d["type"] = "udp"
             d["server"] = s
         }
-        if let detour { d["detour"] = detour }
-        if let domainResolver, d["server"] != nil,
-           d["type"] as? String != "udp" {
+        var tls: [String: Any] = [:]
+        if let host = d["server"] as? String, let address = dnsHostAddresses[host.lowercased()] {
+            d["server"] = address
+            tls["server_name"] = host
+        } else if let domainResolver, d["type"] as? String != "udp" {
             d["domain_resolver"] = domainResolver
         }
+        if detour == nil, d["type"] as? String == "https" {
+            // 直連用的中國公共 DNS（例如 223.5.5.5）收到後量子金鑰交換會直接斷線，只送傳統曲線
+            tls["curve_preferences"] = ["X25519", "P256"]
+        }
+        if !tls.isEmpty { d["tls"] = tls.merging(["enabled": true]) { $1 } }
+        if let detour { d["detour"] = detour }
         return d
     }
 
@@ -457,6 +508,47 @@ enum SingBoxConfigBuilder {
     /// 不能退回直連或拿掉專屬參數硬連，那會外洩流量或少做驗證。
     private static func unavailableOutbound(tag: String) -> [String: Any] {
         ["type": "socks", "tag": tag, "version": "5", "server": "127.0.0.1", "server_port": 1]
+    }
+
+    /// sing-box 檢查設定失敗時，只說得出是「第幾個 outbound」。如果那是節點，就換成連不上的代替品，
+    /// 並回傳它的 tag 與錯誤原因；不是節點造成的錯誤回傳 nil。
+    static func disableNode(blamedBy error: String, in config: inout [String: Any],
+                            nodeTags: Set<String>) -> (tag: String, reason: String)? {
+        guard let match = error.firstMatch(of: #/(outbound|endpoint)s?\[(\d+)\][.:]?\s*(.*)/#), let index = Int(match.2)
+        else { return nil }
+        let section = "\(match.1)s"
+        guard let entries = config[section] as? [[String: Any]], entries.indices.contains(index),
+              let tag = entries[index]["tag"] as? String, nodeTags.contains(tag) else { return nil }
+        disable(index, of: section, tag: tag, in: &config)
+        return (tag, String(match.3))
+    }
+
+    private static func disable(_ index: Int, of section: String, tag: String, in config: inout [String: Any]) {
+        var entries = config[section] as? [[String: Any]] ?? []
+        if section == "outbounds" {
+            entries[index] = unavailableOutbound(tag: tag)
+            config[section] = entries
+        } else {
+            entries.remove(at: index)
+            config[section] = entries.isEmpty ? nil : entries
+            config["outbounds"] = (config["outbounds"] as? [[String: Any]] ?? []) + [unavailableOutbound(tag: tag)]
+        }
+    }
+
+    /// 停用金鑰長度不是 32 位元組的 WireGuard 節點，回傳「節點 tag → 原因」。
+    static func disableBrokenWireGuard(in config: inout [String: Any], nodeTags: Set<String>) -> [String: String] {
+        var rejected: [String: String] = [:]
+        for (index, endpoint) in (config["endpoints"] as? [[String: Any]] ?? []).enumerated().reversed() {
+            guard endpoint["type"] as? String == "wireguard",
+                  let tag = endpoint["tag"] as? String, nodeTags.contains(tag) else { continue }
+            let peers = endpoint["peers"] as? [[String: Any]] ?? []
+            let keys = [endpoint["private_key"]] + peers.flatMap { [$0["public_key"], $0["pre_shared_key"]] }
+            let isBroken = keys.compactMap { $0 as? String }.contains { Data(base64Encoded: $0)?.count != 32 }
+            guard isBroken else { continue }
+            disable(index, of: "endpoints", tag: tag, in: &config)
+            rejected[tag] = "WireGuard 金鑰格式不正確"
+        }
+        return rejected
     }
 
     static func outbound(for node: ProxyNode, tag: String, detour: String? = nil,
@@ -551,7 +643,14 @@ enum SingBoxConfigBuilder {
         if let transport = transportDict(for: node) {
             ob["transport"] = transport
         }
-        if let detour { ob["detour"] = detour }   // 節點鏈：經中轉節點
+        if let detour {
+            ob["detour"] = detour   // 節點鏈：經中轉節點
+        } else if node.proto != .hysteria2 && node.proto != .tuic {
+            // 閒置的 TCP 連線每 45 秒確認一次（與 Chrome 相同）：手機熱點較不會把它清掉，
+            // 睡眠醒來後也能更快發現連線已經斷了。sing-box 預設要等 5 分鐘。
+            ob["tcp_keep_alive"] = "45s"
+            ob["tcp_keep_alive_interval"] = "15s"
+        }
         return ob
     }
 
