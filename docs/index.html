@@ -3,200 +3,248 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>ShadowSpace - macOS 代理工具</title>
+    <title>ShadowSpace：macOS 代理工具</title>
     <meta
       name="description"
-      content="ShadowSpace 是台灣用語友善的 macOS 代理工具，支援選單列常駐、訂閱匯入、規則分流、TUN 增強模式與 Developer ID 公證 DMG 下載。"
+      content="ShadowSpace 是開源的 macOS 代理工具。貼上節點連結就能連線，哪些網站走代理、哪些直連，由你的規則決定。支援 TUN、訂閱匯入與 3x-ui 節點。"
     >
-    <meta property="og:title" content="ShadowSpace - macOS 代理工具">
-    <meta
-      property="og:description"
-      content="一鍵連線、訂閱匯入、規則分流、TUN 增強模式，給 macOS 使用者的 Shadowrocket 風格代理工具。"
-    >
+    <link rel="canonical" href="https://eric-lam.com/shadowspace/">
+    <meta property="og:title" content="ShadowSpace：macOS 代理工具">
+    <meta property="og:description" content="每一條連線，走你指定的路。開源、Apple 公證，支援 TUN、規則分流與訂閱匯入。">
     <meta property="og:type" content="website">
-    <meta property="og:image" content="./screenshot-main.png">
-    <meta name="theme-color" content="#111113">
+    <meta property="og:url" content="https://eric-lam.com/shadowspace/">
+    <meta property="og:image" content="https://eric-lam.com/shadowspace/img/og.jpg">
+    <meta property="og:image:width" content="1200">
+    <meta property="og:image:height" content="630">
+    <meta name="twitter:card" content="summary_large_image">
+    <meta name="theme-color" content="#03050c">
     <link rel="icon" href="./favicon.ico">
     <link rel="icon" type="image/png" href="./app-icon.png">
     <link rel="apple-touch-icon" href="./apple-touch-icon.png">
     <link rel="stylesheet" href="./styles.css">
+    <script src="./space.js" defer></script>
   </head>
   <body>
-    <header class="site-header" aria-label="主要導覽">
-      <a class="brand" href="#top" aria-label="ShadowSpace 首頁">
-        <img src="./app-icon.png" width="40" height="40" alt="">
-        <span>ShadowSpace</span>
+    <a class="skip" href="#content">跳到主要內容</a>
+    <canvas class="space" aria-hidden="true"></canvas>
+
+    <header class="top">
+      <a class="brand" href="./">
+        <img src="./img/icon.webp" width="36" height="36" alt="">
+        ShadowSpace
       </a>
-      <nav class="nav-links" aria-label="頁面區塊">
-        <a href="#download">下載</a>
-        <a href="#features">功能</a>
-        <a href="#routes">引擎差異</a>
+      <nav aria-label="頁面區塊">
+        <a href="#modes">分流</a>
+        <a href="#nodes">節點</a>
+        <a href="#engines">引擎</a>
         <a href="https://github.com/voidful/shadowspace">GitHub</a>
       </nav>
     </header>
 
-    <main id="top">
-      <section class="hero" aria-labelledby="hero-title">
-        <img class="hero-media" src="./hero-background.jpg" alt="" aria-hidden="true">
-        <div class="hero-shade" aria-hidden="true"></div>
+    <main id="content">
+      <section class="hero" id="hero" aria-labelledby="hero-title">
         <div class="hero-copy">
-          <p class="eyebrow">macOS 14+ · Developer ID 公證 DMG</p>
-          <h1 id="hero-title">ShadowSpace</h1>
-          <p class="hero-lede">
-            台灣用語友善的 macOS 代理工具。選單列常駐、一鍵連線、訂閱匯入、規則分流，
-            需要完整能力時也能使用 sing-box 與 TUN 增強模式。
+          <h1 id="hero-title"><span>每一條連線，</span><span>走你指定的路。</span></h1>
+          <p class="lede">
+            ShadowSpace 是開源的 macOS 代理工具。貼上節點連結就能連線，哪些網站走代理、哪些直連，由你的規則決定。
           </p>
-          <div class="hero-actions" aria-label="下載與專案連結">
-            <a class="button button-primary" href="#download">下載最新版</a>
-            <a class="button button-secondary" href="https://github.com/voidful/shadowspace">查看原始碼</a>
+          <div class="actions">
+            <a class="button" href="https://github.com/voidful/shadowspace/releases/download/v0.8.1/ShadowSpace-0.8.1.dmg">下載 v0.8.1</a>
+            <a class="quiet" href="https://github.com/voidful/shadowspace">看原始碼</a>
+          </div>
+          <p class="facts">macOS 14 以上，Apple 晶片，DMG 49 MB，已通過 Apple 公證</p>
+        </div>
+      </section>
+
+      <section class="product" id="product" aria-label="主畫面">
+        <figure class="stage">
+          <img
+            class="window"
+            src="./img/home-dark.webp"
+            width="1800"
+            height="1320"
+            alt="ShadowSpace 首頁：藍色大圓鈕顯示已連線，下方是規則、全域、直連三種模式、目前節點與即時流量圖"
+          >
+          <figcaption>按一下連線，出口、延遲和流量都在同一頁。畫面中的節點與流量是示範資料。</figcaption>
+        </figure>
+      </section>
+
+      <section class="modes" id="modes" aria-labelledby="modes-title">
+        <div class="wrap">
+          <h2 id="modes-title"><span>代理的繞過去，</span><span>直連的走直線，</span><span>拒絕的掉進黑洞。</span></h2>
+          <p class="intro">三種模式隨時切換。按按看，同樣五個目的地會怎麼走。</p>
+
+          <fieldset class="switch">
+            <legend class="sr">分流模式</legend>
+            <label><input type="radio" name="mode" value="rule" checked><span>規則</span></label>
+            <label><input type="radio" name="mode" value="global"><span>全域</span></label>
+            <label><input type="radio" name="mode" value="direct"><span>直連</span></label>
+          </fieldset>
+          <p class="mode-note" data-for="rule">規則：由上而下比對你的規則，沒有比對到的走代理。</p>
+          <p class="mode-note" data-for="global">全域：除了區域網路和廣告，全部走代理。</p>
+          <p class="mode-note" data-for="direct">直連：流量不經過代理。登入旅館 Wi-Fi 時很好用。</p>
+
+          <div class="board">
+            <ul class="requests">
+              <li class="request" data-rule="proxy" data-global="proxy" data-direct="direct">
+                <code>github.com</code><small>規則：網域後綴，代理</small>
+              </li>
+              <li class="request" data-rule="direct" data-global="proxy" data-direct="direct">
+                <code>gov.tw</code><small>規則：網域後綴，直連</small>
+              </li>
+              <li class="request" data-rule="reject" data-global="reject" data-direct="reject">
+                <code>doubleclick.net</code><small>已開啟「阻擋廣告」</small>
+              </li>
+              <li class="request" data-rule="direct" data-global="direct" data-direct="direct">
+                <code>192.168.1.20</code><small>區域網路位址</small>
+              </li>
+              <li class="request" data-rule="proxy" data-global="proxy" data-direct="direct">
+                <code>其他網站</code><small>沒有比對到任何規則</small>
+              </li>
+            </ul>
+            <div class="field" aria-hidden="true">
+              <canvas></canvas>
+              <p class="goal-reject">拒絕</p>
+            </div>
+            <ul class="goals" aria-hidden="true">
+              <li>直連</li><li>直連</li><li class="node">代理節點<small>你選的出口</small></li><li>直連</li><li>直連</li>
+            </ul>
+          </div>
+          <p class="footnote">「阻擋廣告」、GeoIP 與 Geosite 規則需要 sing-box 引擎；依程序名稱分流需要開啟 TUN。</p>
+        </div>
+      </section>
+
+      <section class="nodes" id="nodes" aria-labelledby="nodes-title">
+        <div class="wrap">
+          <h2 id="nodes-title">節點貼上就能用</h2>
+          <div class="pair">
+            <img class="window behind" loading="lazy" src="./img/rules-dark.webp" width="1760" height="1040"
+              alt="規則頁：內建規則開關與五條自訂規則，每條標示代理、直連或拒絕">
+            <img class="window front" loading="lazy" src="./img/servers-dark.webp" width="1760" height="1040"
+              alt="節點頁：六個示範節點，標示協定與延遲，上方有一個自動選最快節點的群組">
+          </div>
+          <div class="columns">
+            <div>
+              <h3>匯入</h3>
+              <p>複製後按一下，格式自動辨識：節點分享連結、base64 訂閱、Clash／Clash.Meta YAML、sing-box JSON，也能掃描剪貼簿裡的 QR Code。</p>
+            </div>
+            <div>
+              <h3>訂閱</h3>
+              <p>定時更新，顯示剩餘流量、到期日與面板公告。支援 3x-ui 3.13 的 XHTTP、mKCP、MASQUE 等新節點。</p>
+            </div>
+            <div>
+              <h3>群組與中轉</h3>
+              <p>把節點編成群組，手動選或自動用最快的；也能先經過中轉節點，再從另一個節點出去。</p>
+            </div>
           </div>
         </div>
       </section>
 
-      <section class="download-band" id="download" aria-labelledby="download-title">
-        <div class="section-inner download-layout">
+      <section class="travel" id="travel" aria-labelledby="travel-title">
+        <div class="wrap">
+          <div class="travel-shot">
+            <img loading="lazy" src="./img/unreachable-dark.webp" width="1020" height="770"
+              alt="連不到伺服器時的首頁：按鈕變成橘色，下方寫出登入 Wi-Fi 的步驟">
+          </div>
           <div>
-            <p class="section-kicker">Latest Release</p>
-            <h2 id="download-title">下載 ShadowSpace v0.8.1</h2>
-            <p>
-              DMG 已用 Developer ID 簽章並送 Apple 公證。下載後打開 <code>.dmg</code>，
-              將 ShadowSpace 拖到「應用程式」即可開始使用。
-            </p>
-          </div>
-          <div class="download-actions">
-            <a
-              class="button button-primary"
-              href="https://github.com/voidful/shadowspace/releases/download/v0.8.1/ShadowSpace-0.8.1.dmg"
-            >
-              下載 DMG
-            </a>
-            <a class="button button-secondary" href="https://github.com/voidful/shadowspace/releases/latest">
-              所有版本
-            </a>
-          </div>
-          <ul class="release-facts" aria-label="Release 資訊">
-            <li>
-              <span>版本</span>
-              <strong>v0.8.1</strong>
-            </li>
-            <li>
-              <span>檔案大小</span>
-              <strong>49 MB</strong>
-            </li>
-            <li>
-              <span>系統需求</span>
-              <strong>macOS 14+，Apple 晶片</strong>
-            </li>
-          </ul>
-        </div>
-      </section>
-
-      <section class="section" id="features" aria-labelledby="features-title">
-        <div class="section-inner">
-          <p class="section-kicker">Designed For Daily Routing</p>
-          <h2 id="features-title">熟悉的代理工作流，整理成乾淨的 Mac App</h2>
-          <div class="feature-grid">
-            <article class="feature-card feature-card-blue">
-              <h3>一鍵連線</h3>
-              <p>首頁大按鈕搭配規則、全域、直連三種模式，平常使用不用鑽進複雜設定。</p>
-            </article>
-            <article class="feature-card feature-card-green">
-              <h3>訂閱與節點管理</h3>
-              <p>節點 URI、base64、Clash / Clash.Meta YAML 訂閱、剪貼簿、QR 掃描與 URL scheme 匯入，還有代理群組與節點鏈。</p>
-            </article>
-            <article class="feature-card feature-card-amber">
-              <h3>規則分流</h3>
-              <p>用網域、IP CIDR、GeoIP、Geosite 與程序規則決定代理、直連或拒絕，並可訂閱遠端規則集（Rule Providers）。</p>
-            </article>
-            <article class="feature-card feature-card-red">
-              <h3>TUN 增強模式</h3>
-              <p>Developer ID 直發版可接管終端機、Docker 等不吃系統代理的流量。</p>
-            </article>
-            <article class="feature-card feature-card-blue">
-              <h3>即時流量圖</h3>
-              <p>首頁折線圖顯示上傳 / 下載速率與本次用量，支援自動連線、設定備份與自動更新檢查。</p>
-            </article>
-            <article class="feature-card feature-card-green">
-              <h3>多語系介面</h3>
-              <p>繁體中文與英文 UI 隨系統語言自動切換。</p>
-            </article>
+            <h2 id="travel-title">連不上的時候，<br>會說清楚原因</h2>
+            <dl>
+              <div>
+                <dt>旅館 Wi-Fi 要先登入</dt>
+                <dd>切到「直連」，登入頁就打得開。登入後切回原本的模式就好。</dd>
+              </div>
+              <div>
+                <dt>伺服器沒有回應</dt>
+                <dd>按鈕變成橘色，畫面寫出下一步，不會只顯示「已連線」。</dd>
+              </div>
+              <div>
+                <dt>當地 DNS 給了假位址</dt>
+                <dd>TUN 開啟時，全域模式的網站查詢都走代理，中斷後自動還原。</dd>
+              </div>
+              <div>
+                <dt>引擎意外停止</dt>
+                <dd>主視窗會打開並說明原因，提醒你流量已經不經過代理。</dd>
+              </div>
+            </dl>
           </div>
         </div>
       </section>
 
-      <section class="showcase" aria-labelledby="showcase-title">
-        <div class="section-inner">
-          <div class="showcase-copy">
-            <p class="section-kicker">Native macOS Feel</p>
-            <h2 id="showcase-title">選單列常駐，視窗介面不打擾</h2>
-            <p>
-              ShadowSpace 用 SwiftUI 做出接近系統原生的操作節奏：首頁看狀態、節點頁管理伺服器、
-              規則頁調整分流、連線頁查看目前流量。
-            </p>
+      <section class="engines" id="engines" aria-labelledby="engines-title">
+        <div class="wrap">
+          <h2 id="engines-title">內建兩種引擎，在設定裡切換</h2>
+          <div class="table" role="region" aria-labelledby="engines-title" tabindex="0">
+            <table>
+              <thead>
+                <tr><td></td><th scope="col">原生<small>預設，只用 Apple 框架</small></th><th scope="col">sing-box<small>功能最完整</small></th></tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row">協定</th>
+                  <td>Shadowsocks、SS-2022、Trojan、VLESS、SOCKS5</td>
+                  <td>Shadowsocks、VMess、VLESS、Trojan、Hysteria2、TUIC、AnyTLS、WireGuard、MASQUE、SOCKS5</td>
+                </tr>
+                <tr>
+                  <th scope="row">REALITY 與 XTLS Vision</th>
+                  <td>支援</td>
+                  <td>支援</td>
+                </tr>
+                <tr>
+                  <th scope="row">XHTTP、mKCP</th>
+                  <td class="no">不支援</td>
+                  <td>支援，由內嵌的官方 Xray 核心連線</td>
+                </tr>
+                <tr>
+                  <th scope="row">TUN</th>
+                  <td class="no">不支援</td>
+                  <td>接管終端機、Docker 等不吃系統代理的流量，連線時需要 Mac 密碼</td>
+                </tr>
+                <tr>
+                  <th scope="row">GeoIP、Geosite、阻擋廣告</th>
+                  <td class="no">不支援</td>
+                  <td>支援，常用規則已隨 app 內嵌</td>
+                </tr>
+                <tr>
+                  <th scope="row">加密 DNS 分流</th>
+                  <td class="no">不支援</td>
+                  <td>DoH、DoH3、DoT</td>
+                </tr>
+                <tr>
+                  <th scope="row">Tailscale</th>
+                  <td class="no">不支援</td>
+                  <td>MagicDNS、子網路路由與 Exit Node</td>
+                </tr>
+              </tbody>
+            </table>
           </div>
-          <img class="product-shot" src="./screenshot-main.png" alt="ShadowSpace 深色主介面截圖">
         </div>
       </section>
 
-      <section class="section section-muted" id="routes" aria-labelledby="routes-title">
-        <div class="section-inner">
-          <p class="section-kicker">Built-in Engines</p>
-          <h2 id="routes-title">一個 App，兩種可切換的代理引擎</h2>
-          <div class="route-grid">
-            <article class="route-card">
-              <h3>sing-box 完整引擎</h3>
-              <p>
-                需要完整協議、TUN、系統代理控制、GeoIP / Geosite 與 DNS 分流時使用，
-                功能最完整。
-              </p>
-              <ul>
-                <li>Shadowsocks、VMess、VLESS、Trojan、Hysteria2、TUIC、AnyTLS、SOCKS5、WireGuard、MASQUE</li>
-                <li>支援 3x-ui 產生的 XHTTP、mKCP 等新型節點</li>
-                <li>TUN 增強模式可接管終端機、Docker 等流量</li>
-                <li>內嵌官方 sing-box 與 Xray 核心</li>
-              </ul>
-            </article>
-            <article class="route-card">
-              <h3>原生引擎</h3>
-              <p>
-                純 Apple 框架實作的 ShadowCore，不依賴外部核心，
-                啟動輕量，適合日常常用節點。
-              </p>
-              <ul>
-                <li>支援 Shadowsocks、Trojan、VLESS、SOCKS5（含 ws/wss）</li>
-                <li>TLS 分片抗封鎖，干擾 DPI 的 SNI 偵測</li>
-                <li>不需下載外部核心或管理員授權</li>
-              </ul>
-            </article>
-          </div>
-        </div>
-      </section>
-
-      <section class="section" aria-labelledby="open-title">
-        <div class="section-inner open-layout">
-          <div>
-            <p class="section-kicker">Open Source</p>
-            <h2 id="open-title">開源、可驗證、可自行建置</h2>
-            <p>
-              專案以 GPL-3.0 釋出。你可以查看原始碼、自己跑測試，也可以用 <code>make release</code>
-              走同一套 Developer ID 打包流程。
-            </p>
-          </div>
-          <div class="open-actions">
-            <a class="button button-secondary" href="https://github.com/voidful/shadowspace">GitHub Repo</a>
-            <a class="button button-secondary" href="https://github.com/voidful/shadowspace/blob/main/PACKAGING.md">
-              發佈打包指南
-            </a>
-          </div>
+      <section class="download" id="download" aria-labelledby="download-title">
+        <div class="core">
+          <h2 id="download-title">下載 ShadowSpace</h2>
+          <p><span>打開 DMG，</span><span>把 ShadowSpace 拖進「應用程式」，</span><span>貼上節點連結就能連線。</span></p>
+          <a class="button" href="https://github.com/voidful/shadowspace/releases/download/v0.8.1/ShadowSpace-0.8.1.dmg">下載 v0.8.1</a>
+          <p class="facts">macOS 14 以上，Apple 晶片</p>
         </div>
       </section>
     </main>
 
-    <footer class="site-footer">
-      <div class="section-inner footer-layout">
-        <p>ShadowSpace · GPL-3.0 · macOS 14+</p>
-        <a href="https://github.com/voidful/shadowspace/releases/latest">Latest Release</a>
-      </div>
+    <footer>
+      <p>ShadowSpace 以 GPL-3.0 開源。</p>
+      <nav aria-label="相關連結">
+        <a href="https://github.com/voidful/shadowspace/releases">所有版本</a>
+        <a href="https://github.com/voidful/shadowspace/blob/main/CHANGELOG.md">變更紀錄</a>
+        <a href="https://github.com/voidful/shadowspace#快速開始">自行編譯</a>
+        <a href="https://github.com/voidful/shadowspace/issues">回報問題</a>
+      </nav>
     </footer>
+
+    <button class="motion-toggle" type="button" aria-pressed="false" hidden>
+      <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+        <path class="pause" d="M4 2h3v12H4zM9 2h3v12H9z"/><path class="play" d="M4 2l9 6-9 6z"/>
+      </svg>
+      <span class="pause">暫停動畫</span><span class="play">播放動畫</span>
+    </button>
   </body>
 </html>
