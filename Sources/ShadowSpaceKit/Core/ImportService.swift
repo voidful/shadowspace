@@ -23,6 +23,43 @@ enum ImportService {
         }
     }
 
+    /// 同一個連線帳號的身分。刻意不含名稱、SNI 與 Short ID：3x-ui 會把剩餘流量與天數寫進名稱，
+    /// REALITY 的 SNI 與 Short ID 也是每次抓訂閱時隨機挑選。
+    private struct NodeIdentity: Hashable {
+        let proto: NodeProtocol
+        let server: String
+        let port: Int
+        let credentials: [String?]
+        let transport: [String?]
+
+        init(_ node: ProxyNode) {
+            proto = node.proto
+            server = node.server
+            port = node.port
+            credentials = [node.uuid, node.password, node.username, node.wgPrivateKey]
+            transport = [node.network, node.wsPath, node.grpcServiceName]
+        }
+    }
+
+    /// 訂閱更新後，相同帳號沿用舊節點的 ID 與中轉設定，選取、群組與延遲紀錄才不會失效。
+    /// 身分相同的節點有多個時，先配同名的，其餘依順序配。
+    static func keepingIDs(of old: [ProxyNode], in incoming: [ProxyNode]) -> [ProxyNode] {
+        var pool = Dictionary(grouping: old, by: NodeIdentity.init)
+        var result = incoming
+        var pending = Array(incoming.indices)
+        for sameNameOnly in [true, false] {
+            pending = pending.filter { index in
+                let key = NodeIdentity(incoming[index])
+                guard let match = pool[key]?.firstIndex(where: { !sameNameOnly || $0.name == incoming[index].name }),
+                      let previous = pool[key]?.remove(at: match) else { return true }
+                result[index].id = previous.id
+                result[index].dialerNodeID = previous.dialerNodeID
+                return false
+            }
+        }
+        return result
+    }
+
     /// 重新匯入同一個手動 VLESS 節點時，補上 Vision 並保留原有 ID 與中轉設定。
     static func mergeNodes(_ incoming: [ProxyNode], into existing: [ProxyNode])
         -> (nodes: [ProxyNode], added: Int, upgraded: [UUID]) {

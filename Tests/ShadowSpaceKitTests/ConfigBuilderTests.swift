@@ -325,10 +325,10 @@ final class ConfigBuilderTests: XCTestCase {
         settings.tailscaleEnabled = true
         settings.tailscaleMagicDNS = true
         settings.remoteDNS = "h3://dns.google/dns-query"
-        settings.chinaDirect = false
+        let rules = [UserRule(type: .ruleSet, value: "https://example.com/a.srs,https://example.com/b.json")]
 
         let result = SingBoxConfigBuilder.build(
-            nodes: [a], selectedID: a.id, settings: settings, mode: .rule)
+            nodes: [a], selectedID: a.id, settings: settings, mode: .rule, rules: rules)
         let data = try SingBoxConfigBuilder.jsonData(result.json)
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("shadowspace-config-\(UUID().uuidString).json")

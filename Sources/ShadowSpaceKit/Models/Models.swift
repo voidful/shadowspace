@@ -12,6 +12,7 @@ enum NodeProtocol: String, Codable, CaseIterable {
     case anytls
     case socks
     case wireguard
+    case masque
 
     var displayName: String {
         switch self {
@@ -24,6 +25,7 @@ enum NodeProtocol: String, Codable, CaseIterable {
         case .anytls: return "AnyTLS"
         case .socks: return "SOCKS"
         case .wireguard: return "WireGuard"
+        case .masque: return "MASQUE"
         }
     }
 
@@ -39,6 +41,7 @@ enum NodeProtocol: String, Codable, CaseIterable {
         case .anytls: return "lock.circle"
         case .socks: return "network"
         case .wireguard: return "point.3.connected.trianglepath.dotted"
+        case .masque: return "theatermasks"
         }
     }
 }
@@ -74,7 +77,7 @@ struct ProxyNode: Codable, Identifiable, Hashable {
     var realityShortID: String?
 
     // 傳輸層
-    var network: String?         // ws / grpc / http
+    var network: String?         // ws / grpc / http / httpupgrade；xhttp / kcp 由 Xray 核心處理
     var wsPath: String?
     var wsHost: String?
     var grpcServiceName: String?
@@ -82,9 +85,12 @@ struct ProxyNode: Codable, Identifiable, Hashable {
     // Hysteria2 混淆
     var obfs: String?
     var obfsPassword: String?
+    var obfsPacketSize: String?  // gecko 封包長度範圍，例 "512-1200"
+    var hopPorts: String?        // 連接埠跳躍範圍，例 "20000-30000,40000"
 
     // TUIC
     var congestionControl: String?
+    var udpRelayMode: String?
 
     // WireGuard
     var wgPrivateKey: String?
@@ -92,12 +98,38 @@ struct ProxyNode: Codable, Identifiable, Hashable {
     var wgPresharedKey: String?
     var wgLocalAddress: [String]?
     var wgMTU: Int?
+    var wgReserved: [Int]?
+
+    /// 只有 Xray 核心懂的分享連結參數（extra、fm、encryption、pqv、pcs…），鍵名與連結一致。
+    var xray: [String: String]?
 
     // 節點鏈：先經此中轉節點，再連到本節點伺服器（sing-box detour）
     var dialerNodeID: UUID?
 
     // 來源訂閱（手動新增為 nil）
     var subscriptionID: UUID?
+
+    /// sing-box 做不到、要交給 Xray 核心的節點。
+    var needsXray: Bool {
+        switch proto {
+        case .masque: return true
+        case .tuic, .anytls, .socks: return false
+        default: return network == "xhttp" || network == "kcp" || xray?.isEmpty == false
+        }
+    }
+
+    /// 節點列表用的傳輸層名稱；一般 TCP 不顯示。
+    var transportLabel: String? {
+        switch network {
+        case "ws": return "WebSocket"
+        case "grpc": return "gRPC"
+        case "http": return "HTTP/2"
+        case "httpupgrade": return "HTTPUpgrade"
+        case "xhttp": return "XHTTP"
+        case "kcp": return "mKCP"
+        default: return nil
+        }
+    }
 
     init(id: UUID = UUID(), name: String, proto: NodeProtocol, server: String, port: Int) {
         self.id = id
@@ -112,9 +144,9 @@ struct ProxyNode: Codable, Identifiable, Hashable {
         case method, password, uuid, alterId, security, flow, username
         case tls, sni, insecure, tlsCertificate, alpn, fingerprint, realityPublicKey, realityShortID
         case network, wsPath, wsHost, grpcServiceName
-        case obfs, obfsPassword, congestionControl
-        case wgPrivateKey, wgPeerPublicKey, wgPresharedKey, wgLocalAddress, wgMTU
-        case dialerNodeID, subscriptionID
+        case obfs, obfsPassword, obfsPacketSize, hopPorts, congestionControl, udpRelayMode
+        case wgPrivateKey, wgPeerPublicKey, wgPresharedKey, wgLocalAddress, wgMTU, wgReserved
+        case xray, dialerNodeID, subscriptionID
     }
 
     // 手寫 decode：舊 state.json 缺新欄位時用預設值，避免升級後節點全失。
@@ -146,12 +178,17 @@ struct ProxyNode: Codable, Identifiable, Hashable {
         grpcServiceName = try c.decodeIfPresent(String.self, forKey: .grpcServiceName)
         obfs = try c.decodeIfPresent(String.self, forKey: .obfs)
         obfsPassword = try c.decodeIfPresent(String.self, forKey: .obfsPassword)
+        obfsPacketSize = try c.decodeIfPresent(String.self, forKey: .obfsPacketSize)
+        hopPorts = try c.decodeIfPresent(String.self, forKey: .hopPorts)
         congestionControl = try c.decodeIfPresent(String.self, forKey: .congestionControl)
+        udpRelayMode = try c.decodeIfPresent(String.self, forKey: .udpRelayMode)
         wgPrivateKey = try c.decodeIfPresent(String.self, forKey: .wgPrivateKey)
         wgPeerPublicKey = try c.decodeIfPresent(String.self, forKey: .wgPeerPublicKey)
         wgPresharedKey = try c.decodeIfPresent(String.self, forKey: .wgPresharedKey)
         wgLocalAddress = try c.decodeIfPresent([String].self, forKey: .wgLocalAddress)
         wgMTU = try c.decodeIfPresent(Int.self, forKey: .wgMTU)
+        wgReserved = try c.decodeIfPresent([Int].self, forKey: .wgReserved)
+        xray = try c.decodeIfPresent([String: String].self, forKey: .xray)
         dialerNodeID = try c.decodeIfPresent(UUID.self, forKey: .dialerNodeID)
         subscriptionID = try c.decodeIfPresent(UUID.self, forKey: .subscriptionID)
     }
@@ -166,6 +203,8 @@ struct Subscription: Codable, Identifiable, Hashable {
     var lastUpdated: Date?
     /// 機場回傳的 subscription-userinfo 原始字串
     var rawUserInfo: String?
+    /// 面板公告（Announce 標頭）
+    var announcement: String?
 
     init(id: UUID = UUID(), name: String, url: String, lastUpdated: Date? = nil, rawUserInfo: String? = nil) {
         self.id = id
@@ -176,7 +215,7 @@ struct Subscription: Codable, Identifiable, Hashable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, url, lastUpdated, rawUserInfo
+        case id, name, url, lastUpdated, rawUserInfo, announcement
     }
 
     init(from decoder: Decoder) throws {
@@ -186,6 +225,7 @@ struct Subscription: Codable, Identifiable, Hashable {
         url = try c.decode(String.self, forKey: .url)
         lastUpdated = try c.decodeIfPresent(Date.self, forKey: .lastUpdated)
         rawUserInfo = try c.decodeIfPresent(String.self, forKey: .rawUserInfo)
+        announcement = try c.decodeIfPresent(String.self, forKey: .announcement)
     }
 
     /// 格式化的流量資訊，例如「已用 12.3 GB / 100 GB · 2026/07/01 到期」
@@ -436,6 +476,14 @@ enum TLSFingerprintOptions {
         ("random", String(localized: "隨機指紋")),
         ("randomized", String(localized: "隨機")),
     ]
+
+    /// 新版 REALITY 伺服器（Xray 26.10 起）會拒絕沒有 X25519MLKEM768 金鑰的 ClientHello，
+    /// 這幾種指紋都不帶，選了必定連不上，因此改用 Chrome。
+    private static let withoutMLKEM: Set<String> = ["edge", "ios", "android", "360", "qq", "random"]
+
+    static func forReality(_ fingerprint: String) -> String {
+        fingerprint.isEmpty || withoutMLKEM.contains(fingerprint.lowercased()) ? "chrome" : fingerprint
+    }
 }
 
 struct AppSettings: Codable {
@@ -460,6 +508,8 @@ struct AppSettings: Codable {
     var engineKind: EngineKind = .native
     /// 拉取訂閱時的 User-Agent（機場常依此決定回傳格式）
     var subscriptionUA = SubscriptionManager.defaultUserAgent
+    /// 本機安裝的隨機識別碼，供有裝置數限制的訂閱辨識（見 SubscriptionManager.deviceHeaders）
+    var deviceID = UUID().uuidString
     /// TLS ClientHello 分片（原生引擎，抗封鎖）
     var tlsFragment = false
     /// uTLS 指紋：sing-box 引擎於節點未帶 fp 時套用；原生引擎的自建 TLS 1.3 目前僅實作 Chrome 指紋，
@@ -507,7 +557,7 @@ struct AppSettings: Codable {
     private enum CodingKeys: String, CodingKey {
         case mixedPort, apiPort, apiSecret, allowLAN, autoSystemProxy
         case tunMode, adBlock, chinaDirect, remoteDNS, localDNS, subAutoUpdateHours, engineKind
-        case subscriptionUA, tlsFragment, tlsFingerprint, nativeTLS, autoConnect, killSwitch, autoCheckUpdates
+        case subscriptionUA, deviceID, tlsFragment, tlsFingerprint, nativeTLS, autoConnect, killSwitch, autoCheckUpdates
         case tailscaleEnabled, tailscaleMagicDNS, tailscaleAuthKey, tailscaleControlURL
         case tailscaleHostname, tailscaleAcceptRoutes, tailscaleExitNode, tailscaleExitNodeAllowLAN
         case latencyTestURL, latencyTestIntervalMinutes, latencyTestToleranceMS, latencyTestConcurrency
@@ -528,7 +578,10 @@ struct AppSettings: Codable {
         localDNS = try c.decodeIfPresent(String.self, forKey: .localDNS) ?? "223.5.5.5"
         subAutoUpdateHours = try c.decodeIfPresent(Int.self, forKey: .subAutoUpdateHours) ?? 0
         engineKind = try c.decodeIfPresent(EngineKind.self, forKey: .engineKind) ?? .native
-        subscriptionUA = try c.decodeIfPresent(String.self, forKey: .subscriptionUA) ?? SubscriptionManager.defaultUserAgent
+        let savedUA = try c.decodeIfPresent(String.self, forKey: .subscriptionUA) ?? ""
+        // 沿用預設 UA 的使用者跟著核心版本走，不停在舊版號
+        subscriptionUA = savedUA.isEmpty || savedUA.hasPrefix("sing-box/") ? SubscriptionManager.defaultUserAgent : savedUA
+        deviceID = try c.decodeIfPresent(String.self, forKey: .deviceID) ?? UUID().uuidString
         tlsFragment = try c.decodeIfPresent(Bool.self, forKey: .tlsFragment) ?? false
         tlsFingerprint = try c.decodeIfPresent(String.self, forKey: .tlsFingerprint) ?? "chrome"
         nativeTLS = try c.decodeIfPresent(Bool.self, forKey: .nativeTLS) ?? true

@@ -50,14 +50,14 @@ xcrun notarytool store-credentials ShadowSpaceNotary \
 ## 發佈
 
 ```bash
-make engine                                                   # 下載並內嵌 sing-box 核心
+make engine                                                   # 下載 sing-box、Xray 核心與常用規則集
 make release SIGN_IDENTITY="Developer ID Application: 你的名字 (TEAMID)"
 ```
 
 `make release` 會依序：
 
-1. 編譯 release → 組裝 `.app` → 內嵌核心
-2. 由內而外用 Hardened Runtime 簽署（先簽 sing-box，再簽 App）
+1. 編譯 release → 組裝 `.app` → 內嵌核心與規則集
+2. 由內而外用 Hardened Runtime 簽署（先簽 sing-box 與 Xray，再簽 App）
 3. 公證 `.app` 並 staple 票證
 4. 打包並簽署 `ShadowSpace-<版本>.dmg`
 5. 公證 DMG 並 staple

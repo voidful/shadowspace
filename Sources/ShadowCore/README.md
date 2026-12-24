@@ -37,7 +37,8 @@
 - **離線 byte-exact**：TLS 1.3 金鑰排程（RFC 8448 KAT）、BLAKE3（官方向量）、REALITY session_id seal / 憑證驗證、
   Vision padding round-trip、SS-2022 TCP/UDP 編解碼 round-trip。
 - **真機**：自建 TLS 1.3 握手（google/cloudflare，含後量子指紋）、UDP relay（SOCKS5 UDP ASSOCIATE → Direct → 真實 DNS）。
-- **待真機驗證**：REALITY+Vision 與 SS-2022 對真實伺服器的完整互通（無公開伺服器可離線驗）。
+  REALITY + Vision 對 Xray 26.12.22 伺服器（macOS 26 以上；雙向傳輸）。
+- **待真機驗證**：SS-2022 對真實伺服器的完整互通（無公開伺服器可離線驗）。
 
 ## 架構
 

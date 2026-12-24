@@ -81,7 +81,7 @@ struct ClientHelloBuilder {
     let sni: String
     let alpn: [String]
     let preset: FingerprintPreset
-    /// REALITY 設定；非 nil 時強制純 X25519、省略憑證壓縮、並把認證封進 session_id。
+    /// REALITY 設定；非 nil 時省略憑證壓縮，並把認證封進 session_id（認證用獨立的 X25519 key_share）。
     var reality: RealityClientConfig? = nil
     /// REALITY session_id 的 unixtime；0 = 取當前時間（測試時可固定）。
     var now: UInt32 = 0
@@ -113,11 +113,12 @@ struct ClientHelloBuilder {
         let g2 = GREASE.values[3]   // 0x3a3a（尾端 GREASE 擴充，須 ≠ g1）
 
         let isReality = reality != nil
-        // 決定 key_share 群組：REALITY 一律純 X25519（伺服器以 X25519 keyshare 做認證 ECDH，避免混合模式歧義）；
-        // 否則 macOS 26+ 用 hybrid + X25519。
+        // 決定 key_share 群組：macOS 26+ 用 hybrid + X25519，舊系統回退純 X25519。
+        // REALITY 也必須如此：新版伺服器（Xray v26.10.31 實測）會把「沒有 X25519MLKEM768、或它不在 X25519 之前」
+        // 的 ClientHello 視為過時客戶端，直接轉送到偽裝站。認證 ECDH 以獨立的 X25519 share 為準，兩者並存無歧義。
         var kexes: [TLS13KeyExchange] = []
         var useHybrid = false
-        if !isReality, preset == .chrome, #available(macOS 26.0, *) { useHybrid = true }
+        if preset == .chrome, #available(macOS 26.0, *) { useHybrid = true }
         if useHybrid { kexes.append(TLS13KeyExchange(group: .x25519mlkem768)) }
         kexes.append(TLS13KeyExchange(group: .x25519))
 

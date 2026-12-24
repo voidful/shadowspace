@@ -194,7 +194,7 @@ struct ServersView: View {
                 ProtocolBadge(proto: node.proto)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(node.name).lineLimit(1)
-                    Text("\(node.server):\(String(node.port))")
+                    Text(verbatim: ["\(node.server):\(node.port)", node.transportLabel].compactMap { $0 }.joined(separator: " · "))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -261,6 +261,9 @@ struct ServersView: View {
                 }
                 if let updated = sub.lastUpdated {
                     Text("上次更新：\(updated.formatted(date: .abbreviated, time: .shortened))")
+                }
+                if let announcement = sub.announcement {
+                    Text("公告：\(announcement)")
                 }
                 Divider()
                 Button("刪除訂閱", role: .destructive) {

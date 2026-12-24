@@ -14,8 +14,11 @@ enum NodeShare {
         node.server.contains(":") ? "[\(node.server)]" : node.server
     }
 
-    private static func queryString(_ items: [(String, String?)]) -> String {
-        let pairs = items.compactMap { key, value -> String? in
+    private static func queryString(_ items: [(String, String?)], xray: [String: String]? = nil) -> String {
+        // Xray 專屬參數沿用連結的鍵名，補在一般欄位後面；同名時以一般欄位為準
+        let known = Set(items.filter { $0.1?.isEmpty == false }.map(\.0))
+        let extras = (xray ?? [:]).filter { !known.contains($0.key) }.sorted { $0.key < $1.key }
+        let pairs = (items + extras.map { ($0.key, $0.value) }).compactMap { key, value -> String? in
             guard let value, !value.isEmpty else { return nil }
             return "\(key)=\(encodeComponent(value))"
         }
@@ -30,7 +33,8 @@ enum NodeShare {
         case .shadowsocks:
             let userinfo = Data("\(node.method ?? "aes-256-gcm"):\(node.password ?? "")".utf8)
                 .base64EncodedString()
-            return "ss://\(userinfo)@\(host):\(node.port)\(name)"
+            let items = node.xray == nil ? [] : securityItems(node) + transportItems(node)
+            return "ss://\(userinfo)@\(host):\(node.port)\(queryString(items, xray: node.xray))\(name)"
 
         case .vmess:
             var json: [String: Any] = [
@@ -43,64 +47,57 @@ enum NodeShare {
                 "scy": node.security ?? "auto",
                 "net": vmessNet(node.network),
                 "type": "none",
-                "tls": node.tls ? "tls" : "",
+                "tls": node.realityPublicKey != nil ? "reality" : (node.tls ? "tls" : ""),
             ]
+            if let pbk = node.realityPublicKey { json["pbk"] = pbk }
+            if let sid = node.realityShortID { json["sid"] = sid }
             if let sni = node.sni { json["sni"] = sni }
             if let fp = node.fingerprint { json["fp"] = fp }
             if let alpn = node.alpn { json["alpn"] = alpn.joined(separator: ",") }
             switch node.network {
-            case "ws", "http":
+            case "ws", "http", "httpupgrade", "xhttp":
                 json["path"] = node.wsPath ?? "/"
                 if let h = node.wsHost { json["host"] = h }
             case "grpc":
                 json["path"] = node.grpcServiceName ?? ""
-            default: break
+            default:
+                if let path = node.wsPath { json["path"] = path }
+                if let h = node.wsHost { json["host"] = h }
             }
+            mergeVMessExtras(node.xray ?? [:], network: node.network, into: &json)
             guard let data = try? JSONSerialization.data(withJSONObject: json, options: [.sortedKeys]) else {
                 return nil
             }
             return "vmess://" + data.base64EncodedString()
 
         case .vless:
-            var items: [(String, String?)] = [("encryption", "none")]
-            if node.realityPublicKey?.isEmpty == false {
-                items.append(("security", "reality"))
-                items.append(("pbk", node.realityPublicKey))
-                items.append(("sid", node.realityShortID))
-            } else if node.tls {
-                items.append(("security", "tls"))
-            } else {
-                items.append(("security", "none"))
-            }
-            items.append(("sni", node.sni))
-            items.append(("fp", node.fingerprint))
+            var items: [(String, String?)] = [("encryption", node.xray?["encryption"] ?? "none")]
+            items.append(contentsOf: securityItems(node))
             items.append(("flow", node.flow))
-            items.append(("alpn", node.alpn?.joined(separator: ",")))
-            if node.insecure { items.append(("allowInsecure", "1")) }
             items.append(contentsOf: transportItems(node))
-            return "vless://\(node.uuid ?? "")@\(host):\(node.port)\(queryString(items))\(name)"
+            return "vless://\(node.uuid ?? "")@\(host):\(node.port)\(queryString(items, xray: node.xray))\(name)"
 
         case .trojan:
-            var items: [(String, String?)] = [
-                ("sni", node.sni),
-                ("fp", node.fingerprint),
-                ("alpn", node.alpn?.joined(separator: ",")),
-            ]
-            if node.insecure { items.append(("allowInsecure", "1")) }
-            items.append(contentsOf: transportItems(node))
-            return "trojan://\(encodeComponent(node.password ?? ""))@\(host):\(node.port)\(queryString(items))\(name)"
+            let items = securityItems(node) + transportItems(node)
+            return "trojan://\(encodeComponent(node.password ?? ""))@\(host):\(node.port)\(queryString(items, xray: node.xray))\(name)"
 
         case .hysteria2:
             var items: [(String, String?)] = [("sni", node.sni)]
             if node.insecure { items.append(("insecure", "1")) }
             items.append(("obfs", node.obfs))
             items.append(("obfs-password", node.obfsPassword))
-            return "hysteria2://\(encodeComponent(node.password ?? ""))@\(host):\(node.port)\(queryString(items))\(name)"
+            let size = (node.obfsPacketSize ?? "").split(separator: "-").map(String.init)
+            if size.count == 2 { items += [("minPacketSize", size[0]), ("maxPacketSize", size[1])] }
+            items.append(("mport", node.hopPorts))
+            var extras = node.xray ?? [:]
+            if let pin = extras.removeValue(forKey: "pcs") { extras["pinSHA256"] = pin }
+            return "hysteria2://\(encodeComponent(node.password ?? ""))@\(host):\(node.port)\(queryString(items, xray: extras))\(name)"
 
         case .tuic:
             var items: [(String, String?)] = [
                 ("sni", node.sni),
                 ("congestion_control", node.congestionControl),
+                ("udp_relay_mode", node.udpRelayMode),
                 ("alpn", node.alpn?.joined(separator: ",")),
             ]
             if node.insecure { items.append(("allow_insecure", "1")) }
@@ -119,7 +116,19 @@ enum NodeShare {
             }
             return "socks://\(host):\(node.port)\(name)"
         case .wireguard:
-            return nil   // WireGuard 用設定檔，無分享連結
+            guard let key = node.wgPrivateKey, let publicKey = node.wgPeerPublicKey else { return nil }
+            let items: [(String, String?)] = [
+                ("publickey", publicKey),
+                ("address", node.wgLocalAddress?.joined(separator: ",")),
+                ("presharedkey", node.wgPresharedKey),
+                ("mtu", node.wgMTU.map(String.init)),
+                ("reserved", node.wgReserved?.map(String.init).joined(separator: ",")),
+            ]
+            return "wireguard://\(encodeComponent(key))@\(host):\(node.port)\(queryString(items, xray: node.xray))\(name)"
+        case .masque:
+            let items = securityItems(node) + [("type", "masque"), ("path", node.wsPath), ("host", node.wsHost)]
+            let key = node.password.map { encodeComponent($0) + "@" } ?? ""
+            return "masque://\(key)\(host):\(node.port)\(queryString(items, xray: node.xray))\(name)"
         }
     }
 
@@ -128,8 +137,33 @@ enum NodeShare {
         case "ws": return "ws"
         case "grpc": return "grpc"
         case "http": return "h2"
+        case "httpupgrade", "xhttp", "kcp": return network!
         default: return "tcp"
         }
+    }
+
+    /// URIParser.vmessQuery 的反向：把 Xray 參數放回 VMess JSON 的欄位。
+    private static func mergeVMessExtras(_ xray: [String: String], network: String?, into json: inout [String: Any]) {
+        var extras = xray
+        if let nested = XrayConfigBuilder.jsonObject(extras.removeValue(forKey: "extra")) {
+            json.merge(nested) { current, _ in current }
+        }
+        if let kind = extras.removeValue(forKey: "headerType") { json["type"] = kind }
+        if network == "xhttp", let mode = extras["mode"] { json["type"] = mode }
+        if let seed = extras.removeValue(forKey: "seed") { json["path"] = seed }
+        json.merge(extras) { current, _ in current }
+    }
+
+    private static func securityItems(_ node: ProxyNode) -> [(String, String?)] {
+        var items: [(String, String?)] = []
+        if node.realityPublicKey?.isEmpty == false {
+            items += [("security", "reality"), ("pbk", node.realityPublicKey), ("sid", node.realityShortID)]
+        } else {
+            items.append(("security", node.tls ? "tls" : "none"))
+        }
+        items += [("sni", node.sni), ("fp", node.fingerprint), ("alpn", node.alpn?.joined(separator: ","))]
+        if node.insecure { items.append(("allowInsecure", "1")) }
+        return items
     }
 
     private static func transportItems(_ node: ProxyNode) -> [(String, String?)] {
@@ -140,8 +174,13 @@ enum NodeShare {
             return [("type", "grpc"), ("serviceName", node.grpcServiceName)]
         case "http":
             return [("type", "http"), ("path", node.wsPath), ("host", node.wsHost)]
+        case "httpupgrade", "xhttp":
+            return [("type", node.network), ("path", node.wsPath), ("host", node.wsHost)]
+        case "kcp":
+            return [("type", "kcp")]
         default:
-            return []
+            // TCP：只有 HTTP 偽裝才有路徑與主機
+            return node.wsPath == nil ? [] : [("type", "tcp"), ("path", node.wsPath), ("host", node.wsHost)]
         }
     }
 

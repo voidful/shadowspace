@@ -76,6 +76,48 @@ private struct PreparedSingBoxConfig: @unchecked Sendable {
     let data: Data
     let tagByNodeID: [UUID: String]
     let tagByGroupID: [UUID: String]
+    let xray: EngineManager.XrayLaunch?
+    /// Xray 無法使用的節點與原因
+    let xrayRejected: [UUID: String]
+}
+
+private extension SingBoxBuildWork {
+    /// 產生 sing-box 設定；有節點需要 Xray 時，一併配好本機連接埠並驗證 Xray 設定。
+    func prepare() throws -> PreparedSingBoxConfig {
+        let xrayNodes = nodes.filter(\.needsXray)
+        var bridge: XrayBridge?
+        var launch: EngineManager.XrayLaunch?
+        var rejected: [UUID: String] = [:]
+        if !xrayNodes.isEmpty {
+            if let binary = EngineManager.findBinary(.xray) {
+                let ports = try LoopbackPorts.allocate(xrayNodes.count + 1)
+                let candidate = XrayBridge(
+                    ports: Dictionary(uniqueKeysWithValues: zip(xrayNodes.map(\.id), ports)),
+                    egressPort: ports[xrayNodes.count],
+                    password: UUID().uuidString,
+                    binaryPath: binary.path)
+                let result = EngineManager.prepareXray(binary: binary, nodes: xrayNodes, bridge: candidate,
+                                                       defaultFingerprint: settings.tlsFingerprint)
+                launch = result.launch
+                rejected = result.rejected
+                if launch != nil {
+                    bridge = XrayBridge(ports: candidate.ports.filter { rejected[$0.key] == nil },
+                                        egressPort: candidate.egressPort,
+                                        password: candidate.password, binaryPath: binary.path)
+                }
+            } else {
+                let reason = EngineManager.EngineError.xrayNotFound.localizedDescription
+                for node in xrayNodes { rejected[node.id] = reason }
+            }
+        }
+        let result = SingBoxConfigBuilder.build(
+            nodes: nodes, selectedID: selectedID, settings: settings, mode: mode,
+            groups: groups, rules: rules, xray: bridge)
+        return PreparedSingBoxConfig(
+            data: try SingBoxConfigBuilder.jsonData(result.json),
+            tagByNodeID: result.tagByNodeID, tagByGroupID: result.tagByGroupID,
+            xray: launch, xrayRejected: rejected)
+    }
 }
 
 enum ConnectionTransport: Equatable {
@@ -137,6 +179,7 @@ final class AppState: ObservableObject {
     @Published var latencies: [UUID: Int] = [:]   // ms；測過但失敗 = -1
     @Published var isPinging = false
     @Published var engineVersion: String?         // sing-box 版本；bootstrap() 於背景查得後填入
+    @Published var xrayVersion: String?           // Xray 版本；沒有節點需要時可以不裝
     @Published var engineInstallStatus: String?   // 下載引擎時的進度文字
     @Published var isInstallingEngine = false
 
@@ -310,13 +353,14 @@ final class AppState: ObservableObject {
             // 殘留清理與版本查詢牽涉子程序與檔案系統，丟背景執行緒別卡主執行緒；
             // 但必須「先清完再開網路監看」——否則 auto-connect 會與清理搶跑，
             // 剛設好的系統代理被誤判為殘留清掉（表現為連上卻不走代理）。
-            let outcome = await Task.detached { () -> (version: String?, residual: Bool) in
+            let outcome = await Task.detached { () -> (version: String?, xray: String?, residual: Bool) in
                 EngineManager.killOrphans()
                 let residual = SystemProxyManager.residualProxyDetected()
                 if residual { SystemProxyManager.disable() }
-                return (EngineManager.version(), residual)
+                return (EngineManager.version(), EngineManager.version(.xray), residual)
             }.value
             self.engineVersion = outcome.version
+            self.xrayVersion = outcome.xray
             if outcome.residual {
                 self.appendLog("[啟動] 偵測到上次殘留的系統代理，已清除並還原網路設定")
             }
@@ -509,40 +553,41 @@ final class AppState: ObservableObject {
         }
 
         do {
-            // 引擎不存在就自動下載，新手不用碰終端機
-            if EngineManager.findBinary() == nil {
+            // 核心不存在就自動下載，新手不用碰終端機。Xray 只有目前選的節點需要時才抓。
+            var missing: [EngineCore] = EngineManager.findBinary() == nil ? [.singbox] : []
+            if resolvedNode?.needsXray == true, EngineManager.findBinary(.xray) == nil { missing.append(.xray) }
+            if !missing.isEmpty {
                 isInstallingEngine = true
                 defer { isInstallingEngine = false }
-                _ = try await EngineInstaller.installLatest { [weak self] msg in
-                    Task { @MainActor in self?.engineInstallStatus = msg }
+                for core in missing {
+                    try await EngineInstaller.installLatest(core) { [weak self] msg in
+                        Task { @MainActor in self?.engineInstallStatus = msg }
+                    }
+                    try Task.checkCancellation()   // 下載期間使用者按取消
                 }
-                try Task.checkCancellation()   // 下載期間使用者按取消
                 engineVersion = EngineManager.version()
+                xrayVersion = EngineManager.version(.xray)
                 engineInstallStatus = nil
             }
 
             let work = SingBoxBuildWork(
                 nodes: nodes, selectedID: selectedNodeID,
                 settings: settings, mode: mode, groups: groups, rules: rules)
-            let prepared = try await Task.detached(priority: .userInitiated) {
-                let result = SingBoxConfigBuilder.build(
-                    nodes: work.nodes, selectedID: work.selectedID,
-                    settings: work.settings, mode: work.mode,
-                    groups: work.groups, rules: work.rules)
-                return PreparedSingBoxConfig(
-                    data: try SingBoxConfigBuilder.jsonData(result.json),
-                    tagByNodeID: result.tagByNodeID,
-                    tagByGroupID: result.tagByGroupID)
-            }.value
+            let prepared = try await Task.detached(priority: .userInitiated) { try work.prepare() }.value
+            if let node = resolvedNode, let reason = prepared.xrayRejected[node.id] {
+                throw EngineManager.EngineError.checkFailed("「\(node.name)」\(reason)")
+            }
             tagByNodeID = prepared.tagByNodeID
             tagByGroupID = prepared.tagByGroupID
 
-            logs.clear()
+            logs.replace(with: nodes.compactMap { node in
+                prepared.xrayRejected[node.id].map { "[Xray] 略過「\(node.name)」：\($0)" }
+            })
             try Task.checkCancellation()   // 啟動引擎前（含引擎已安裝的常見路徑）給取消一個機會
             if work.settings.tunMode {
-                try engine.startPrivileged(configData: prepared.data)
+                try engine.startPrivileged(configData: prepared.data, xray: prepared.xray)
             } else {
-                try engine.start(configData: prepared.data)
+                try engine.start(configData: prepared.data, xray: prepared.xray)
             }
 
             guard await api.waitReady() else {
@@ -920,8 +965,8 @@ final class AppState: ObservableObject {
         if merged.added > 0 { parts.append("匯入 \(merged.added) 個節點") }
         if !merged.upgraded.isEmpty { parts.append("更新 \(merged.upgraded.count) 個節點") }
         if subAdded > 0 { parts.append("新增 \(subAdded) 個訂閱") }
-        let pinHint = unparsed.contains(where: URIParser.requiresHysteriaCertificate)
-            ? String(localized: "含 pinSHA256 的 Hysteria 2 連結需要改用內含憑證的客戶端 JSON。") : nil
+        let unsupportedHint = unparsed.contains { $0.lowercased().hasPrefix("vpn://") }
+            ? String(localized: "AmneziaWG（vpn://）節點請改用 AmneziaVPN App。") : nil
         if parts.isEmpty, !parsed.isEmpty, subErrors.isEmpty { parts.append(String(localized: "略過重複節點")) }
         if parts.isEmpty {
 #if APP_STORE
@@ -929,13 +974,13 @@ final class AppState: ObservableObject {
 #else
             let noneFound = "沒有找到可匯入的內容。支援 \(URIParser.supportedSchemesText) 連結或訂閱網址。"
 #endif
-            let err = pinHint ?? subErrors.first ?? noneFound
+            let err = unsupportedHint ?? subErrors.first ?? noneFound
             if reportFailure { errorMessage = err }
             return err
         }
         var summary = "已" + parts.joined(separator: "、")
         if !unparsed.isEmpty { summary += "；另有 \(unparsed.count) 行無法辨識" }
-        if let pinHint { summary += "。" + pinHint }
+        if let unsupportedHint { summary += "。" + unsupportedHint }
         toastMessage = summary
         return nil
     }
@@ -969,10 +1014,12 @@ final class AppState: ObservableObject {
             }
             return
         }
-        let result = try await SubscriptionManager.fetch(urlString: trimmed, userAgent: settings.subscriptionUA)
+        let result = try await SubscriptionManager.fetch(
+            urlString: trimmed, userAgent: settings.subscriptionUA, deviceID: settings.deviceID)
         var sub = Subscription(name: result.suggestedName ?? "訂閱", url: trimmed)
         sub.lastUpdated = Date()
         sub.rawUserInfo = result.userInfo
+        sub.announcement = result.announcement
         subscriptions.append(sub)
         let incoming = result.nodes.map { node -> ProxyNode in
             var node = node
@@ -989,17 +1036,21 @@ final class AppState: ObservableObject {
     func refreshSubscription(_ id: UUID, quiet: Bool = false) async {
         guard let index = subscriptions.firstIndex(where: { $0.id == id }) else { return }
         do {
-            let result = try await SubscriptionManager.fetch(urlString: subscriptions[index].url, userAgent: settings.subscriptionUA)
+            let result = try await SubscriptionManager.fetch(
+                urlString: subscriptions[index].url, userAgent: settings.subscriptionUA, deviceID: settings.deviceID)
             let oldSelectedName = selectedNode?.name
-            let incoming = result.nodes.map { node -> ProxyNode in
-                var node = node
-                node.subscriptionID = id
-                return node
-            }
+            let incoming = ImportService.keepingIDs(
+                of: nodes.filter { $0.subscriptionID == id },
+                in: result.nodes.map { node -> ProxyNode in
+                    var node = node
+                    node.subscriptionID = id
+                    return node
+                })
             // 替換整個陣列只發布一次，避免更新大型訂閱時清除一次再逐節點重繪。
             nodes = nodes.filter { $0.subscriptionID != id } + incoming
             subscriptions[index].lastUpdated = Date()
             subscriptions[index].rawUserInfo = result.userInfo
+            subscriptions[index].announcement = result.announcement
             // 盡量保住原本選的節點（依名稱比對）
             if !isSelectableOutbound(selectedNodeID) {
                 selectedNodeID = nodes.first { $0.name == oldSelectedName }?.id ?? nodes.first?.id
@@ -1215,9 +1266,13 @@ final class AppState: ObservableObject {
 #if APP_STORE
         return "（App Store 版使用原生代理核心，不產生 sing-box 設定）"
 #else
+        // 除錯檢視：Xray 的連接埠每次連線才分配，這裡用固定值示意
+        let xrayIDs = nodes.filter(\.needsXray).map(\.id)
+        let bridge = xrayIDs.isEmpty ? nil : XrayBridge(
+            ports: Dictionary(uniqueKeysWithValues: zip(xrayIDs, 20001...)), egressPort: 20000, password: "***")
         let result = SingBoxConfigBuilder.build(
             nodes: nodes, selectedID: selectedNodeID,
-            settings: settings, mode: mode, groups: groups, rules: rules)
+            settings: settings, mode: mode, groups: groups, rules: rules, xray: bridge)
         if let data = try? SingBoxConfigBuilder.jsonData(result.json),
            let text = String(data: data, encoding: .utf8) {
             return text
@@ -1287,12 +1342,15 @@ final class AppState: ObservableObject {
         isInstallingEngine = true
         defer { isInstallingEngine = false }
         do {
-            let version = try await EngineInstaller.installLatest { [weak self] msg in
-                Task { @MainActor in self?.engineInstallStatus = msg }
+            for core in EngineCore.allCases {
+                try await EngineInstaller.installLatest(core) { [weak self] msg in
+                    Task { @MainActor in self?.engineInstallStatus = msg }
+                }
             }
-            engineVersion = version
+            engineVersion = EngineManager.version()
+            xrayVersion = EngineManager.version(.xray)
             engineInstallStatus = nil
-            toastMessage = "引擎已安裝：\(version)"
+            toastMessage = "引擎已是最新：sing-box \(engineVersion ?? "—")、Xray \(xrayVersion ?? "—")"
         } catch {
             engineInstallStatus = nil
             errorMessage = error.localizedDescription

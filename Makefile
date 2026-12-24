@@ -19,9 +19,9 @@ setup: engine app
 	@echo ""
 	@echo "✅ 完成！執行 make run 啟動 ShadowSpace"
 
-## 下載 sing-box 核心到 vendor/（App 內也可自動下載，但發佈版建議內嵌）
+## 下載 sing-box、Xray 核心與規則集到 vendor/（核心也可由 App 自動下載，但發佈版建議內嵌）
 engine:
-	./scripts/fetch-singbox.sh
+	./scripts/fetch-engines.sh
 
 build:
 	swift build -c release
@@ -42,13 +42,16 @@ app: build
 		cp -R Localizations/*.lproj $(APP_BUNDLE)/Contents/Resources/ 2>/dev/null; \
 		echo "已內嵌在地化（en / zh-Hant）"; \
 	fi
-	@if [ -f vendor/sing-box ]; then \
-		mkdir -p $(APP_BUNDLE)/Contents/Resources/bin; \
-		cp vendor/sing-box $(APP_BUNDLE)/Contents/Resources/bin/sing-box; \
-		echo "已內嵌 sing-box 引擎"; \
-	else \
-		echo "（未內嵌引擎：App 會在首次連線自動下載。發佈版請先 make engine）"; \
-	fi
+	@mkdir -p $(APP_BUNDLE)/Contents/Resources/bin; \
+	for core in sing-box xray; do \
+		if [ -f vendor/$$core ]; then \
+			cp vendor/$$core $(APP_BUNDLE)/Contents/Resources/bin/$$core; \
+			echo "已內嵌 $$core 核心"; \
+		else \
+			echo "（未內嵌 $$core：App 會在需要時自動下載。發佈版請先 make engine）"; \
+		fi; \
+	done
+	@if [ -d vendor/rules ]; then cp -R vendor/rules $(APP_BUNDLE)/Contents/Resources/rules; echo "已內嵌規則集"; fi
 	@SIGN_IDENTITY='$(SIGN_IDENTITY)' ./scripts/sign.sh $(APP_BUNDLE)
 
 ## 重新簽署既有 bundle（改了憑證時用）
@@ -80,8 +83,8 @@ release:
 		echo '   make release SIGN_IDENTITY="Developer ID Application: 你的名字 (TEAMID)"'; \
 		exit 1; \
 	fi
-	@if [ ! -f vendor/sing-box ]; then \
-		echo "❌ 發佈版需內嵌引擎，請先執行：make engine"; \
+	@if [ ! -f vendor/sing-box ] || [ ! -f vendor/xray ] || [ ! -d vendor/rules ]; then \
+		echo "❌ 發佈版需內嵌引擎與規則集，請先執行：make engine"; \
 		exit 1; \
 	fi
 	$(MAKE) app SIGN_IDENTITY='$(SIGN_IDENTITY)'

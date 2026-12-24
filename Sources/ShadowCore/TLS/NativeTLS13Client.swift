@@ -136,7 +136,7 @@ public final class NativeTLS13Client: ByteStream, @unchecked Sendable {
         }
     }
 
-    private func handshake() async throws {
+    func handshake() async throws {
         // 1. ClientHello（明文）+ CCS（相容模式）
         let ch = try ClientHelloBuilder(sni: sni, alpn: alpn, preset: preset, reality: reality).build()
         try await records.writePlaintext(type: ContentType.handshake, body: ch.handshakeMessage, recordVersion: 0x0301)
@@ -248,6 +248,9 @@ public final class NativeTLS13Client: ByteStream, @unchecked Sendable {
             let (t, payload) = try await records.readRecord()
             switch t {
             case ContentType.applicationData:
+                // 長度 0 的應用資料合法（RFC 8446 §5.4），REALITY 伺服器握手後也會送來模仿真站。
+                // ByteStream 以空資料表示 EOF，所以必須略過，否則會誤判成對端關閉。
+                if payload.isEmpty { continue }
                 return payload
             case ContentType.handshake:
                 // 交握後訊息。KeyUpdate(0x18) 必須處理：伺服器已輪替其送出金鑰，否則後續解密失敗。

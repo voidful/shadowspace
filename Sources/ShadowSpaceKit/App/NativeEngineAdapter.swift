@@ -25,6 +25,9 @@ enum NativeEngineAdapter {
         guard node.tlsCertificate == nil else {
             throw AdapterError.unsupported("含自訂 TLS 憑證的節點需要 sing-box 引擎")
         }
+        guard !node.needsXray, [nil, "", "tcp", "ws"].contains(node.network) else {
+            throw AdapterError.unsupported("原生引擎不支援此節點的傳輸方式（\(node.transportLabel ?? "Xray 專屬功能")），請改用 sing-box 引擎")
+        }
         let host = node.server
         let port = UInt16(clamping: node.port)
 
@@ -47,6 +50,9 @@ enum NativeEngineAdapter {
             return outbound
 
         case .trojan:
+            guard node.tls, node.realityPublicKey == nil else {
+                throw AdapterError.unsupported("原生引擎的 Trojan 只支援一般 TLS，請改用 sing-box 引擎")
+            }
             return TrojanOutbound(name: node.name, host: host, port: port,
                                   password: node.password ?? "",
                                   transport: transport(for: node, defaultTLS: true, tls: tls))
@@ -91,6 +97,8 @@ enum NativeEngineAdapter {
             throw AdapterError.unsupported("原生引擎不支援 AnyTLS，請改用 sing-box 引擎")
         case .wireguard:
             throw AdapterError.unsupported("原生引擎不支援 WireGuard（需 Packet Tunnel），請改用 sing-box 引擎")
+        case .masque:
+            throw AdapterError.unsupported("原生引擎不支援 MASQUE，請改用 sing-box 引擎")
         }
     }
 

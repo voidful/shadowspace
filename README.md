@@ -14,7 +14,7 @@ ShadowSpace 是一款 Shadowrocket 風格的 macOS 代理工具。它保留簡�
 
 | 引擎 | 用途 | 技術 |
 |---|---|---|
-| `sing-box（完整）` | 需要完整協議、TUN、系統代理控制、GeoIP / Geosite 與 DNS 分流 | 內嵌或自動下載官方 sing-box 核心 |
+| `sing-box（完整）` | 需要完整協議、TUN、系統代理控制、GeoIP / Geosite 與 DNS 分流 | 內嵌官方 sing-box 核心；XHTTP 等新型節點由同樣內嵌的官方 Xray 核心連線 |
 | `原生` | 純 Apple 框架、不依賴外部核心，啟動輕量，具抗封鎖能力 | `ShadowCore`（SS / SS-2022 / Trojan / VLESS，含 REALITY / XTLS Vision / 自建 TLS 1.3 指紋 / UDP） |
 
 <div align="center">
@@ -37,7 +37,7 @@ ShadowSpace 是一款 Shadowrocket 風格的 macOS 代理工具。它保留簡�
 - **節點鏈 / Relay**：先經中轉節點再落地（`detour`）
 - 分流規則：網域後綴 / 關鍵字 / 完整網域、IP CIDR、GeoIP、Geosite、程序名稱，策略可選代理、直連、拒絕
 - **Rule Providers**：可訂閱的遠端規則集（`.srs`）
-- 訂閱管理：剩餘流量、到期日、一鍵更新、定時自動更新、可調拉取 User-Agent
+- 訂閱管理：剩餘流量、到期日、面板公告、一鍵更新、定時自動更新、可調拉取 User-Agent；支援 3x-ui 的裝置數限制（HWID）
 - **即時流量圖**：上傳 / 下載速率折線圖與本次用量統計
 - **Kill switch 防洩漏**：引擎意外停止時保留系統代理擋住流量外洩
 - **自動連線 On-demand**：偵測到網路就自動連上
@@ -55,24 +55,25 @@ ShadowSpace 是一款 Shadowrocket 風格的 macOS 代理工具。它保留簡�
 - **抗封鎖 / 抗偵測**：自建 TLS 1.3 客戶端，把 ClientHello 偽裝成瀏覽器指紋（macOS 26+ 送後量子 X25519MLKEM768），
   並原生支援 **REALITY**（抗主動探測）與 **XTLS Vision**（藏 TLS-in-TLS 特徵）
 - **TLS 分片（抗封鎖）**：把 TLS ClientHello 切段送出，干擾 DPI 的 SNI 偵測
-- 不支援 VMess、Hysteria2、TUIC、WireGuard、TUN、GeoIP / Geosite 與 DoH / DoT 分流（請改用 sing-box 引擎）
+- 不支援 VMess、Hysteria2、TUIC、WireGuard、XHTTP、TUN、GeoIP / Geosite 與 DoH / DoT 分流（請改用 sing-box 引擎）
 
 更多原生核心細節見 [Sources/ShadowCore/README.md](Sources/ShadowCore/README.md)。
 
 ### sing-box 完整引擎
 
-- 支援 Shadowsocks、VMess、VLESS（含 Reality）、Trojan、Hysteria2、TUIC、**AnyTLS**、SOCKS5、WireGuard
+- 支援 Shadowsocks、VMess、VLESS（含 Reality）、Trojan、Hysteria2（含 Gecko 混淆與連接埠跳躍）、TUIC、**AnyTLS**、SOCKS5、WireGuard
+- **支援 3x-ui 3.13 產生的節點**：XHTTP（含上下行分離與 XMUX）、mKCP、MASQUE、VLESS 加密、REALITY ML-DSA-65、FinalMask 與憑證指紋（`pinSHA256`）。這些節點由官方 Xray 核心連線，分流、DNS、TUN 與中轉照常可用
 - 支援 TUN / 增強模式，可接管終端機、Docker 等不吃系統代理的流量
 - 可自動設定系統代理，也可手動指向 `127.0.0.1:7890`
 - 支援 GeoIP / Geosite、程序名稱規則、**Rule Providers（可訂閱規則集）**、一鍵廣告阻擋
 - 支援遠端 / 直連 DNS 分流，包含 DoH、DoH3 與 DoT
 - **Tailscale 私有組網**：MagicDNS、子網路路由與 Exit Node，可安全存取家中電腦、NAS 與私有服務
 - **Kill switch**：引擎意外停止時保留系統代理，避免流量直連外洩
-- 第一次連線可自動下載官方 `sing-box` 核心；發佈版建議先內嵌核心
+- 發佈版已內嵌核心與常用分流規則；自行編譯且沒有內嵌時，第一次連線會自動下載官方核心並核對雜湊值
 
 ## 系統需求
 
-- macOS 14 Sonoma 以上
+- macOS 14 Sonoma 以上；[Releases](https://github.com/voidful/shadowspace/releases) 的版本只支援 Apple 晶片
 - 編譯需要 Xcode 或 Command Line Tools
 
 ## 快速開始
@@ -82,7 +83,7 @@ make setup
 make run
 ```
 
-`make setup` 會下載 `sing-box` 核心、編譯並打包 `.app`。如果只想跑開發版：
+`make setup` 會下載 sing-box 與 Xray 核心、編譯並打包 `.app`。如果只想跑開發版：
 
 ```bash
 make dev
@@ -97,15 +98,21 @@ make dev
 可在「設定」切換代理引擎：
 
 - `原生`：預設引擎，純 Swift / Apple framework，適合 SS / SS-2022 / Trojan / VLESS（含 REALITY、XTLS Vision、自建 TLS 1.3 指紋與 UDP），強化抗封鎖能力。
-- `sing-box（完整）`：完整協議與 TUN 能力，適合需要 VMess、Hysteria2、TUIC、WireGuard、TUN 或 GeoIP / Geosite 的使用者。
+- `sing-box（完整）`：完整協議與 TUN 能力，適合需要 VMess、Hysteria2、TUIC、WireGuard、XHTTP、TUN 或 GeoIP / Geosite 的使用者。
 
 ## 常見問題
 
 **原生引擎和 sing-box 引擎差在哪？**  
-原生引擎用純 Apple 框架實作、不依賴外部核心，除 SS / Trojan / VLESS / SOCKS5 外，還自建 TLS 1.3（偽裝瀏覽器指紋）並支援 REALITY、XTLS Vision、Shadowsocks-2022 與 UDP，具備抗主動探測 / TLS-in-TLS 偵測的抗封鎖能力；sing-box 引擎功能最完整，額外含 TUN、VMess、Hysteria2、TUIC、WireGuard 與 GeoIP / Geosite 分流。
+原生引擎用純 Apple 框架實作、不依賴外部核心，除 SS / Trojan / VLESS / SOCKS5 外，還自建 TLS 1.3（偽裝瀏覽器指紋）並支援 REALITY、XTLS Vision、Shadowsocks-2022 與 UDP，具備抗主動探測 / TLS-in-TLS 偵測的抗封鎖能力；sing-box 引擎功能最完整，額外含 TUN、VMess、Hysteria2、TUIC、WireGuard、XHTTP 與 GeoIP / Geosite 分流。
 
 **第一次連線很慢？**  
-使用 `sing-box（完整）` 時，首次連線可能會下載核心引擎與分流規則檔；之後就會快很多。發佈版建議用 `make engine` 先內嵌核心。
+自行編譯、又沒有先用 `make engine` 內嵌核心時，首次連線會先下載核心。[Releases](https://github.com/voidful/shadowspace/releases) 的版本已經內嵌核心與常用分流規則，不需要另外下載。
+
+**連不上新版 Xray / 3x-ui 的 REALITY 節點？**  
+Xray 26.10.31 起，REALITY 伺服器只接受帶有後量子金鑰交換（X25519MLKEM768）的客戶端。請更新到 ShadowSpace 0.8.0 以上；使用原生引擎時需要 macOS 26 以上，較舊的 macOS 請改用 sing-box 引擎。
+
+**哪些 3x-ui 節點不能用？**  
+AmneziaWG（`vpn://`）請用 AmneziaVPN。MTProto（`tg://proxy`）是 Telegram 專用代理，請直接在 Telegram 開啟。XDRIVE 在 3x-ui 中沒有分享連結，無法匯入。
 
 **設定系統代理失敗？**  
 修改網路設定需要管理員帳號。也可以關掉「連線時自動設定系統代理」，手動把 HTTP / SOCKS 代理指到 `127.0.0.1:7890`。
@@ -122,7 +129,7 @@ App Store 建置使用 Apple NetworkExtension 透明代理。該建置需以對�
 
 在 GitHub 版選「節點 → 新增 → 匯入 sing-box JSON…」，開啟 `client/sing-box-client.json`。在「設定 → 引擎」選「sing-box（完整）」。在節點清單選 `home-reality` 走 VLESS + XTLS Vision + REALITY（TCP），選 `home-hy2` 走 Hysteria 2（UDP）。兩者是可切換的獨立節點。App Store 版的原生引擎不支援 Hysteria 2。
 
-ShadowSpace 只取出節點，保留 Hysteria 2 的內嵌 PEM 憑證。DNS、TUN 和分流規則由 ShadowSpace 管理。若分享連結含 `pinSHA256`，請使用上述 JSON；這個值是整張憑證的指紋，不能當作 sing-box 的公鑰指紋。
+ShadowSpace 只取出節點，保留 Hysteria 2 的內嵌 PEM 憑證。DNS、TUN 和分流規則由 ShadowSpace 管理。含 `pinSHA256` 的分享連結也可以直接匯入。
 
 **訂閱匯入失敗？**  
 支援 base64 節點清單、Clash / Clash.Meta YAML 與 sing-box JSON，會依內容自動判型。若仍失敗，可到「設定 → 訂閱」調整拉取 User-Agent 再試（機場常依 UA 回傳不同格式）。
@@ -141,7 +148,7 @@ Tests/
 └── ShadowSpaceKitTests/
 
 scripts/
-├── fetch-singbox.sh
+├── fetch-engines.sh
 ├── sign.sh
 ├── make-dmg.sh
 └── notarize.sh
@@ -161,7 +168,7 @@ make engine
 - `swift test`：單元測試
 - `make dev`：直接執行開發版
 - `make app`：打包 `build/ShadowSpace.app`
-- `make engine`：下載並內嵌 `sing-box`
+- `make engine`：下載 sing-box、Xray 與常用分流規則到 `vendor/`，供打包時內嵌
 
 ## 發佈
 
@@ -192,6 +199,7 @@ make release SIGN_IDENTITY="Developer ID Application: 你的名字 (TEAMID)"
 - [x] Tailscale / MagicDNS / Exit Node 與 DNS over HTTP/3
 - [x] 多語系 UI（繁中 / 英文）
 - [x] 自動更新檢查（GitHub Releases）
+- [x] 3x-ui 3.13 新協議（Xray 核心）
 - [ ] Sparkle 靜默自動安裝（需簽章環境 / appcast）
 - [ ] 全域快捷鍵
 
@@ -199,6 +207,6 @@ make release SIGN_IDENTITY="Developer ID Application: 你的名字 (TEAMID)"
 
 本專案以 **[GPL-3.0](LICENSE)** 釋出。
 
-sing-box 引擎使用 [sing-box](https://github.com/SagerNet/sing-box)（GPLv3）作為獨立、未修改的子程序；二進位檔來自官方 GitHub Releases，發佈版可內嵌於 `.app`。分流規則集來自 [sing-geosite](https://github.com/SagerNet/sing-geosite) 與 [sing-geoip](https://github.com/SagerNet/sing-geoip)。
+sing-box 引擎使用 [sing-box](https://github.com/SagerNet/sing-box)（GPLv3）作為獨立、未修改的子程序；二進位檔來自官方 GitHub Releases，發佈版可內嵌於 `.app`。[Xray-core](https://github.com/XTLS/Xray-core)（MPL-2.0）以相同方式使用。分流規則集來自 [sing-geosite](https://github.com/SagerNet/sing-geosite) 與 [sing-geoip](https://github.com/SagerNet/sing-geoip)。
 
-原生引擎以 `ShadowCore`（純 Apple 框架）實作，不包含 `sing-box` 或外部核心下載。
+原生引擎以 `ShadowCore`（純 Apple 框架）實作，不使用 `sing-box`、Xray 或其他外部核心。

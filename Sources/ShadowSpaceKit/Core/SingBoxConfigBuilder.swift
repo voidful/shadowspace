@@ -18,6 +18,7 @@ enum SingBoxConfigBuilder {
     static let autoTag = "AUTO"
     static let directTag = "DIRECT"
     static let tailscaleTag = "TAILSCALE"
+    static let xrayEgressTag = "xray-egress"
 
     private static let ruleSetBaseURL: [String: String] = [
         "geosite": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set",
@@ -29,7 +30,8 @@ enum SingBoxConfigBuilder {
                       settings: AppSettings,
                       mode: ProxyMode,
                       groups: [ProxyGroup] = [],
-                      rules userRules: [UserRule] = []) -> BuildResult {
+                      rules userRules: [UserRule] = [],
+                      xray: XrayBridge? = nil) -> BuildResult {
 
         // --- 唯一化 outbound tag ---
         var usedTags: Set<String> = [selectorTag, autoTag, directTag, tailscaleTag]
@@ -94,7 +96,16 @@ enum SingBoxConfigBuilder {
         }
         var endpoints: [[String: Any]] = []
         for node in nodes {
-            if node.proto == .wireguard {
+            if let port = xray?.ports[node.id], let xray {
+                // 協議交給 Xray，這裡只看到一個本機 SOCKS；節點鏈在 Xray 的出口端套用
+                outbounds.append([
+                    "type": "socks", "tag": tagByNodeID[node.id]!, "version": "5",
+                    "server": "127.0.0.1", "server_port": port,
+                    "username": XrayBridge.user, "password": xray.password,
+                ])
+            } else if node.needsXray {
+                outbounds.append(unavailableOutbound(tag: tagByNodeID[node.id]!))
+            } else if node.proto == .wireguard {
                 endpoints.append(wireguardEndpoint(for: node, tag: tagByNodeID[node.id]!))
             } else {
                 let detour = node.dialerNodeID.flatMap { tagByNodeID[$0] }
@@ -110,7 +121,20 @@ enum SingBoxConfigBuilder {
         // --- 路由規則 ---
         // 順序：sniff → (TUN: DNS 劫持) → 私有 IP 直連 → 廣告阻擋（所有模式）
         //      → 模式捷徑（Global/Direct）→ 自訂規則 → 中國大陸直連 → final
-        var routeRules: [[String: Any]] = [["action": "sniff"]]
+        var routeRules: [[String: Any]] = []
+        if let xray {
+            // Xray 的對外連線一律由 sing-box 撥號：有中轉的走中轉，其餘直連。必須排在最前面，否則會繞回代理形成迴圈。
+            for node in nodes where xray.ports[node.id] != nil {
+                guard let relay = node.dialerNodeID.flatMap({ tagByNodeID[$0] }) else { continue }
+                routeRules.append(["inbound": [xrayEgressTag], "auth_user": [XrayBridge.egressUser(for: node)],
+                                   "outbound": relay])
+            }
+            routeRules.append(["inbound": [xrayEgressTag], "outbound": directTag])
+            if settings.tunMode, let path = xray.binaryPath {
+                routeRules.append(["process_path": [path], "outbound": directTag])
+            }
+        }
+        routeRules.append(["action": "sniff"])
         if settings.tunMode {
             routeRules.append(["protocol": "dns", "action": "hijack-dns"])
         }
@@ -130,14 +154,8 @@ enum SingBoxConfigBuilder {
         func ensureRuleSet(_ tag: String) {
             guard ruleSets[tag] == nil else { return }
             let repo = tag.hasPrefix("geoip-") ? "geoip" : "geosite"
-            ruleSets[tag] = [
-                "type": "remote",
-                "tag": tag,
-                "format": "binary",
-                "url": "\(ruleSetBaseURL[repo]!)/\(tag).srs",
-                "download_detour": directTag,
-                "update_interval": "3d",
-            ]
+            ruleSets[tag] = remoteRuleSet(tag: tag, url: "\(ruleSetBaseURL[repo]!)/\(tag).srs",
+                                          format: "binary", interval: "3d")
         }
 
         if settings.adBlock {
@@ -157,10 +175,7 @@ enum SingBoxConfigBuilder {
                     let tag = "ruleset-\(urlRuleSetIndex)"
                     urlRuleSetIndex += 1
                     let format = url.lowercased().hasSuffix(".srs") ? "binary" : "source"
-                    ruleSets[tag] = [
-                        "type": "remote", "tag": tag, "format": format,
-                        "url": url, "download_detour": directTag, "update_interval": "1d",
-                    ]
+                    ruleSets[tag] = remoteRuleSet(tag: tag, url: url, format: format, interval: "1d")
                     tags.append(tag)
                 }
                 var d: [String: Any] = ["rule_set": tags]
@@ -197,9 +212,9 @@ enum SingBoxConfigBuilder {
         // --- DNS ---
         var dnsRules: [[String: Any]] = []
         if settings.tailscaleEnabled && settings.tailscaleMagicDNS {
-            // sing-box 1.12–1.13 相容寫法：先問 MagicDNS，有答案才採用；一般網域會繼續走後續規則。
+            // 只有 tailnet 自己的網域交給 MagicDNS，其餘走後續規則
             dnsRules.append([
-                "ip_accept_any": true,
+                "preferred_by": [tailscaleTag],
                 "action": "route",
                 "server": "dns-tailscale",
             ])
@@ -256,6 +271,16 @@ enum SingBoxConfigBuilder {
             "listen": listenAddr,
             "listen_port": settings.mixedPort,
         ])
+        if let xray {
+            let users = Set(nodes.filter { xray.ports[$0.id] != nil }.map(XrayBridge.egressUser)).sorted()
+            inbounds.append([
+                "type": "socks",
+                "tag": xrayEgressTag,
+                "listen": "127.0.0.1",
+                "listen_port": xray.egressPort,
+                "users": users.map { ["username": $0, "password": xray.password] },
+            ])
+        }
 
         var config: [String: Any] = [
             "log": ["level": "info", "timestamp": true],
@@ -276,6 +301,13 @@ enum SingBoxConfigBuilder {
             config["endpoints"] = endpoints
         }
         return BuildResult(json: config, tagByNodeID: tagByNodeID, tagByGroupID: tagByGroupID)
+    }
+
+    /// 遠端規則集：經代理更新（下載來源 GitHub 在中國大陸常連不上），啟動時先用本機起始檔。
+    private static func remoteRuleSet(tag: String, url: String, format: String, interval: String) -> [String: Any] {
+        ["type": "remote", "tag": tag, "format": format, "url": url,
+         "initial_path": RuleSetSeed.path(tag: tag, format: format),
+         "http_client": ["detour": selectorTag], "update_interval": interval]
     }
 
     static func jsonData(_ config: [String: Any]) throws -> Data {
@@ -409,6 +441,7 @@ enum SingBoxConfigBuilder {
         if let psk = node.wgPresharedKey, !psk.isEmpty {
             peer["pre_shared_key"] = psk
         }
+        if let reserved = node.wgReserved { peer["reserved"] = reserved }
         var endpoint: [String: Any] = [
             "type": "wireguard",
             "tag": tag,
@@ -420,6 +453,12 @@ enum SingBoxConfigBuilder {
         return endpoint
     }
 
+    /// 需要 Xray 但核心沒有啟動的節點：保留在清單裡，但一定連不上。
+    /// 不能退回直連或拿掉專屬參數硬連，那會外洩流量或少做驗證。
+    private static func unavailableOutbound(tag: String) -> [String: Any] {
+        ["type": "socks", "tag": tag, "version": "5", "server": "127.0.0.1", "server_port": 1]
+    }
+
     static func outbound(for node: ProxyNode, tag: String, detour: String? = nil,
                          defaultFingerprint: String? = nil) -> [String: Any] {
         var ob: [String: Any] = [
@@ -428,8 +467,8 @@ enum SingBoxConfigBuilder {
             "server_port": node.port,
         ]
         switch node.proto {
-        case .wireguard:
-            ob["type"] = "direct"   // 不會到這：WG 走 endpoint，已在 build() 過濾
+        case .wireguard, .masque:
+            return unavailableOutbound(tag: tag)   // 不會到這：WG 走 endpoint、MASQUE 走 Xray，已在 build() 分流
         case .shadowsocks:
             ob["type"] = "shadowsocks"
             ob["method"] = node.method ?? "aes-256-gcm"
@@ -437,7 +476,9 @@ enum SingBoxConfigBuilder {
         case .vmess:
             ob["type"] = "vmess"
             ob["uuid"] = node.uuid ?? ""
-            ob["security"] = node.security ?? "auto"
+            // sing-box 的 auto 遇到 TLS 會改成不加密的 zero，新版 Xray 伺服器已拒絕；Mac 都有 AES 硬體加速，直接指定
+            let cipher = node.security ?? "auto"
+            ob["security"] = cipher == "auto" ? "aes-128-gcm" : cipher
             ob["alter_id"] = node.alterId ?? 0
         case .vless:
             ob["type"] = "vless"
@@ -449,14 +490,26 @@ enum SingBoxConfigBuilder {
         case .hysteria2:
             ob["type"] = "hysteria2"
             ob["password"] = node.password ?? ""
-            if let obfs = node.obfs {
-                ob["obfs"] = ["type": obfs, "password": node.obfsPassword ?? ""]
+            if let type = node.obfs {
+                var obfs: [String: Any] = ["type": type, "password": node.obfsPassword ?? ""]
+                let size = (node.obfsPacketSize ?? "").split(separator: "-").compactMap { Int($0) }
+                if size.count == 2 {
+                    obfs["min_packet_size"] = size[0]
+                    obfs["max_packet_size"] = size[1]
+                }
+                ob["obfs"] = obfs
+            }
+            let hops = hopRanges(node.hopPorts)
+            if !hops.isEmpty {
+                ob["server_ports"] = hops
+                ob["hop_interval"] = "10s"
             }
         case .tuic:
             ob["type"] = "tuic"
             ob["uuid"] = node.uuid ?? ""
             ob["password"] = node.password ?? ""
             if let cc = node.congestionControl { ob["congestion_control"] = cc }
+            if let relay = node.udpRelayMode { ob["udp_relay_mode"] = relay }
         case .anytls:
             ob["type"] = "anytls"
             ob["password"] = node.password ?? ""
@@ -483,8 +536,9 @@ enum SingBoxConfigBuilder {
             default: supportsUTLS = false
             }
             let fallbackFP = (supportsUTLS && !(defaultFingerprint ?? "").isEmpty) ? defaultFingerprint : nil
+            let isReality = node.realityPublicKey?.isEmpty == false
             if let fp = node.fingerprint ?? fallbackFP {
-                tls["utls"] = ["enabled": true, "fingerprint": fp]
+                tls["utls"] = ["enabled": true, "fingerprint": isReality ? TLSFingerprintOptions.forReality(fp) : fp]
             }
             if let pbk = node.realityPublicKey, !pbk.isEmpty {
                 var reality: [String: Any] = ["enabled": true, "public_key": pbk]
@@ -499,6 +553,16 @@ enum SingBoxConfigBuilder {
         }
         if let detour { ob["detour"] = detour }   // 節點鏈：經中轉節點
         return ob
+    }
+
+    /// "20000-30000,40000" → sing-box 的 ["20000:30000", "40000:40000"]
+    private static func hopRanges(_ spec: String?) -> [String] {
+        (spec ?? "").split(separator: ",").compactMap { part in
+            let ends = part.split(separator: "-").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+            guard let low = ends.first, let high = ends.last, ends.count <= 2,
+                  low <= high, (1...65535).contains(low), high <= 65535 else { return nil }
+            return "\(low):\(high)"
+        }
     }
 
     private static func transportDict(for node: ProxyNode) -> [String: Any]? {
@@ -519,6 +583,12 @@ enum SingBoxConfigBuilder {
             if let host = node.wsHost {
                 t["headers"] = ["Host": host]
             }
+            return t
+        case "httpupgrade":
+            // 「?ed=」是 Xray 客戶端自己的早期資料參數，不屬於真正的路徑
+            let path = (node.wsPath ?? "/").components(separatedBy: "?ed=")[0]
+            var t: [String: Any] = ["type": "httpupgrade", "path": path]
+            if let host = node.wsHost { t["host"] = host }
             return t
         case "grpc":
             var t: [String: Any] = ["type": "grpc"]

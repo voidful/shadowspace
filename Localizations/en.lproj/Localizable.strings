@@ -19,14 +19,15 @@
 "切換至 sing-box 並啟用 TUN" = "Switch to sing-box and enable TUN";
 "下次連線時，TUN 會接管終端機等不使用系統代理的流量，並要求管理員授權。" = "The next connection will request administrator authorization and use TUN for traffic from apps that ignore the system proxy, including Terminal.";
 "已更新接管設定，重新連線後生效" = "Reconnect to apply the new traffic capture settings.";
-"原生引擎純 Apple 框架、不依賴外部核心，支援 SS / Trojan / VLESS / SOCKS5（含 ws/wss），並支援 REALITY、XTLS Vision 與自建 TLS 1.3 偽裝瀏覽器指紋；尚不支援 Hysteria2 / TUIC / VMess / TUN——這些請改用 sing-box 引擎。" = "The native engine uses pure Apple frameworks with no external core. Supports SS / Trojan / VLESS / SOCKS5 (incl. ws/wss), plus REALITY, XTLS Vision, and a built-in TLS 1.3 browser-fingerprint disguise; Hysteria2 / TUIC / VMess / TUN are not yet supported — use the sing-box engine for those.";
+"原生引擎純 Apple 框架、不依賴外部核心，支援 SS / Trojan / VLESS / SOCKS5（含 ws/wss），並支援 REALITY、XTLS Vision 與自建 TLS 1.3 偽裝瀏覽器指紋；尚不支援 Hysteria2 / TUIC / VMess / XHTTP / TUN——這些請改用 sing-box 引擎。" = "The native engine uses pure Apple frameworks with no external core. Supports SS / Trojan / VLESS / SOCKS5 (incl. ws/wss), plus REALITY, XTLS Vision, and a built-in TLS 1.3 browser-fingerprint disguise; Hysteria2 / TUIC / VMess / XHTTP / TUN are not yet supported — use the sing-box engine for those.";
 "原生 TLS 指紋偽裝（抗封鎖）" = "Native TLS fingerprint disguise (anti-censorship)";
 "TLS 指紋偽裝（uTLS）" = "TLS fingerprint disguise (uTLS)";
-"核心引擎使用開源專案 sing-box（GPLv3），以獨立子程序方式執行。" = "The core engine uses the open-source sing-box (GPLv3), run as a separate subprocess.";
+"核心引擎使用開源專案 sing-box（GPLv3）與 Xray-core（MPL-2.0），以獨立子程序方式執行。" = "The core engines are the open-source sing-box (GPLv3) and Xray-core (MPL-2.0), run as separate subprocesses.";
 "代理引擎" = "Proxy engine";
 "引擎" = "Engine";
 "核心引擎" = "Core engine";
 "sing-box 版本" = "sing-box version";
+"Xray 版本" = "Xray version";
 "下載並安裝引擎" = "Download and install engine";
 "更新引擎" = "Update engine";
 "尚未安裝" = "Not installed";
@@ -55,11 +56,16 @@
 "允許不安全憑證" = "Allow insecure certificates";
 "壅塞控制" = "Congestion control";
 "混淆密碼" = "Obfs password";
+"連接埠跳躍（可空）" = "Port hopping (optional)";
 "混淆（obfs，可空）" = "Obfuscation (obfs, optional)";
 "認證" = "Authentication";
 "基本" = "Basic";
 "逾時" = "Timeout";
 "WireGuard 請用「貼上匯入」貼入 .conf 設定檔內容" = "For WireGuard, use Paste to Import with your .conf file contents";
+"MASQUE 請用「貼上匯入」貼入 masque:// 分享連結" = "For MASQUE, use Paste to Import with the masque:// share link";
+"Xray 核心" = "Xray core";
+"進階參數" = "Advanced parameters";
+"此節點由 Xray 核心連線。每行一個「名稱=值」，名稱與分享連結相同，例如 mode、extra、encryption、fm。" = "The Xray core connects this node. One name=value per line, using the same names as the share link, such as mode, extra, encryption or fm.";
 
 /* Settings */
 "Kill switch（防洩漏）" = "Kill switch (leak protection)";
@@ -298,6 +304,7 @@
 "請填寫密碼" = "Enter a password";
 "請填寫 UUID" = "Enter a UUID";
 "WireGuard 請改用「貼上匯入」新增" = "For WireGuard, add via Paste to Import";
+"MASQUE 請改用「貼上匯入」新增" = "For MASQUE, add via Paste to Import";
 "預設（跟隨全域）" = "Default (follow global)";
 
 /* Home / status */
@@ -339,5 +346,6 @@
 "只匯入節點；DNS、分流與 TUN 沿用 ShadowSpace 設定。" = "Only nodes will be imported. ShadowSpace keeps its DNS, routing, and TUN settings.";
 "無法讀取設定檔。" = "Could not read the configuration file.";
 "設定檔沒有可匯入的節點。請選擇 sing-box 客戶端 JSON。" = "No supported nodes found. Choose a sing-box client JSON file.";
-"含 pinSHA256 的 Hysteria 2 連結需要改用內含憑證的客戶端 JSON。" = "For Hysteria 2 links with pinSHA256, import the client JSON containing the certificate.";
+"AmneziaWG（vpn://）節點請改用 AmneziaVPN App。" = "For AmneziaWG (vpn://) nodes, use the AmneziaVPN app.";
+"公告：%@" = "Announcement: %@";
 "略過重複節點" = "Skipped duplicate nodes";

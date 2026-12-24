@@ -62,15 +62,23 @@ enum SingBoxNodeParser {
             if let obfs = ob["obfs"] as? [String: Any] {
                 node.obfs = obfs["type"] as? String
                 node.obfsPassword = obfs["password"] as? String
+                if let low = intValue(obfs, "min_packet_size"), let high = intValue(obfs, "max_packet_size") {
+                    node.obfsPacketSize = "\(low)-\(high)"
+                }
+            }
+            let ranges = (ob["server_ports"] as? [String]) ?? (ob["server_ports"] as? String).map { [$0] } ?? []
+            if !ranges.isEmpty {
+                node.hopPorts = ranges.map { $0.replacingOccurrences(of: ":", with: "-") }.joined(separator: ",")
             }
         case .tuic:
             node.uuid = ob["uuid"] as? String
             node.password = ob["password"] as? String
             node.congestionControl = ob["congestion_control"] as? String
+            node.udpRelayMode = ob["udp_relay_mode"] as? String
         case .socks:
             node.username = ob["username"] as? String
             node.password = ob["password"] as? String
-        case .wireguard:
+        case .wireguard, .masque:
             break
         }
 
@@ -112,6 +120,10 @@ enum SingBoxNodeParser {
                 node.network = "http"
                 node.wsPath = tr["path"] as? String
                 if let host = tr["host"] as? [String] { node.wsHost = host.first }
+            case "httpupgrade":
+                node.network = "httpupgrade"
+                node.wsPath = tr["path"] as? String
+                node.wsHost = tr["host"] as? String
             default:
                 break
             }
@@ -131,6 +143,7 @@ enum SingBoxNodeParser {
         node.wgPresharedKey = peer["pre_shared_key"] as? String
         node.wgLocalAddress = ep["address"] as? [String]
         node.wgMTU = intValue(ep, "mtu")
+        if let reserved = peer["reserved"] as? [Int], reserved.count == 3 { node.wgReserved = reserved }
         return node
     }
 

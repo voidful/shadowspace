@@ -44,6 +44,7 @@ struct NodeEditorSheet: View {
                 authSection
                 if showsTLSSection { tlsSection }
                 if showsTransportSection { transportSection }
+                if showsXraySection { xraySection }
                 relaySection
             }
             .formStyle(.grouped)
@@ -71,7 +72,7 @@ struct NodeEditorSheet: View {
         .onChange(of: draft.proto) { _, newProto in
             // 切換協議時調整 TLS 預設：trojan/hy2/tuic 必為 TLS
             switch newProto {
-            case .trojan, .hysteria2, .tuic: draft.tls = true
+            case .trojan, .hysteria2, .tuic, .masque: draft.tls = true
             case .shadowsocks:
                 draft.tls = false
                 if draft.method == nil { draft.method = "aes-256-gcm" }
@@ -95,6 +96,10 @@ struct NodeEditorSheet: View {
             if (draft.password ?? "").isEmpty { return "請填寫密碼" }
         case .socks:
             break
+        case .masque:
+            if (draft.password ?? "").isEmpty, draft.xray?["headers"] == nil {
+                return "MASQUE 請改用「貼上匯入」新增"
+            }
         case .wireguard:
             if (draft.wgPrivateKey ?? "").isEmpty || (draft.wgPeerPublicKey ?? "").isEmpty {
                 return "WireGuard 請改用「貼上匯入」新增"
@@ -141,6 +146,7 @@ struct NodeEditorSheet: View {
                 if (draft.obfs ?? "").isEmpty == false {
                     SecureInput("混淆密碼", text: optional($draft.obfsPassword))
                 }
+                TextField("連接埠跳躍（可空）", text: optional($draft.hopPorts), prompt: Text(verbatim: "20000-30000"))
             case .tuic:
                 TextField("UUID", text: optional($draft.uuid))
                 SecureInput("密碼", text: optional($draft.password))
@@ -154,6 +160,9 @@ struct NodeEditorSheet: View {
             case .wireguard:
                 Text("WireGuard 請用「貼上匯入」貼入 .conf 設定檔內容")
                     .font(.callout).foregroundStyle(.secondary)
+            case .masque:
+                Text("MASQUE 請用「貼上匯入」貼入 masque:// 分享連結")
+                    .font(.callout).foregroundStyle(.secondary)
             }
         }
     }
@@ -162,14 +171,14 @@ struct NodeEditorSheet: View {
 
     private var showsTLSSection: Bool {
         switch draft.proto {
-        case .vmess, .vless, .trojan, .hysteria2, .tuic, .anytls: return true
+        case .vmess, .vless, .trojan, .hysteria2, .tuic, .anytls, .masque: return true
         case .shadowsocks, .socks, .wireguard: return false
         }
     }
 
     private var tlsForced: Bool {
         switch draft.proto {
-        case .trojan, .hysteria2, .tuic, .anytls: return true
+        case .trojan, .hysteria2, .tuic, .anytls, .masque: return true
         default: return false
         }
     }
@@ -193,7 +202,7 @@ struct NodeEditorSheet: View {
                         Text(fp).tag(fp)
                     }
                 }
-                if draft.proto == .vless {
+                if [.vless, .vmess, .trojan].contains(draft.proto) {
                     TextField("Reality 公鑰（pbk，可空）", text: optional($draft.realityPublicKey))
                     TextField("Reality Short ID（sid）", text: optional($draft.realityShortID))
                 }
@@ -218,9 +227,12 @@ struct NodeEditorSheet: View {
                 Text("WebSocket").tag("ws")
                 Text("gRPC").tag("grpc")
                 Text("HTTP/2").tag("http")
+                Text("HTTPUpgrade").tag("httpupgrade")
+                Text("XHTTP").tag("xhttp")
+                Text("mKCP").tag("kcp")
             }
             switch draft.network {
-            case "ws", "http":
+            case "ws", "http", "httpupgrade", "xhttp":
                 TextField("路徑", text: optional($draft.wsPath), prompt: Text("/"))
                 TextField("Host（可空）", text: optional($draft.wsHost))
             case "grpc":
@@ -229,6 +241,47 @@ struct NodeEditorSheet: View {
                 EmptyView()
             }
         }
+    }
+
+    // MARK: - Xray 進階參數
+
+    private var showsXraySection: Bool {
+        switch draft.proto {
+        case .tuic, .anytls, .socks: return false
+        default: return draft.needsXray
+        }
+    }
+
+    @ViewBuilder
+    private var xraySection: some View {
+        Section {
+            TextField("進階參數", text: Binding(
+                get: { Self.paramText(draft.xray) },
+                set: { draft.xray = Self.params(from: $0) }
+            ), prompt: Text(verbatim: "mode=auto"), axis: .vertical)
+            .lineLimit(2...8)
+            .font(.callout.monospaced())
+        } header: {
+            Text("Xray 核心")
+        } footer: {
+            Text("此節點由 Xray 核心連線。每行一個「名稱=值」，名稱與分享連結相同，例如 mode、extra、encryption、fm。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    static func paramText(_ params: [String: String]?) -> String {
+        (params ?? [:]).sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "\n")
+    }
+
+    static func params(from text: String) -> [String: String]? {
+        var out: [String: String] = [:]
+        for line in text.split(whereSeparator: \.isNewline) {
+            let pair = line.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            let key = pair[0].trimmingCharacters(in: .whitespaces)
+            guard pair.count == 2, !key.isEmpty else { continue }
+            out[key] = String(pair[1])
+        }
+        return out.isEmpty ? nil : out
     }
 
     // MARK: - 節點鏈（中轉）

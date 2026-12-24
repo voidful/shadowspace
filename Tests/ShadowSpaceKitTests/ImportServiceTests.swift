@@ -69,4 +69,29 @@ final class ImportServiceTests: XCTestCase {
         XCTAssertTrue(result.upgraded.isEmpty)
         XCTAssertEqual(result.nodes, [old, other, vision])
     }
+
+    /// 3x-ui 把剩餘流量寫進名稱、每次隨機挑 Short ID；更新訂閱後仍要認得是同一個節點。
+    func testRefreshKeepsNodeIDsWhenRemarkAndShortIDChange() throws {
+        func node(_ user: Int, _ sid: String, _ name: String) throws -> ProxyNode {
+            try XCTUnwrap(URIParser.parse("vless://9a4b2c33-1111-2222-3333-44445555666\(user)@a.example:443?security=reality&pbk=K&sid=\(sid)#\(name)"))
+        }
+        var old = [try node(1, "aa", "alice-10GB"), try node(2, "aa", "bob-5GB")]
+        old[1].dialerNodeID = UUID()
+        let incoming = [try node(2, "bb", "bob-4GB"), try node(1, "cc", "alice-9GB"), try node(3, "aa", "carol")]
+
+        let merged = ImportService.keepingIDs(of: old, in: incoming)
+
+        XCTAssertEqual(merged.map(\.id), [old[1].id, old[0].id, incoming[2].id])
+        XCTAssertEqual(merged.map(\.name), ["bob-4GB", "alice-9GB", "carol"])
+        XCTAssertEqual(merged[0].dialerNodeID, old[1].dialerNodeID)
+        XCTAssertEqual(merged[0].realityShortID, "bb")
+    }
+
+    /// 同一組帳號出現在多個節點（不同 SNI）時，同名的優先對應，不會互相交換。
+    func testRefreshMatchesSameNameFirst() throws {
+        let uri = "vless://9a4b2c33-1111-2222-3333-444455556666@a.example:443?security=tls"
+        let old = [try XCTUnwrap(URIParser.parse(uri + "&sni=one#one")), try XCTUnwrap(URIParser.parse(uri + "&sni=two#two"))]
+        let incoming = [try XCTUnwrap(URIParser.parse(uri + "&sni=two#two")), try XCTUnwrap(URIParser.parse(uri + "&sni=one#one"))]
+        XCTAssertEqual(ImportService.keepingIDs(of: old, in: incoming).map(\.id), [old[1].id, old[0].id])
+    }
 }

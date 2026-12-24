@@ -50,7 +50,7 @@ final class URIParserTests: XCTestCase {
 
     func testVMessUnsupportedTransportSkipped() {
         let json = """
-        {"ps":"kcp node","add":"1.1.1.1","port":443,"id":"x","net":"kcp"}
+        {"ps":"quic node","add":"1.1.1.1","port":443,"id":"x","net":"quic"}
         """
         let encoded = Data(json.utf8).base64EncodedString()
         XCTAssertNil(URIParser.parse("vmess://\(encoded)"))

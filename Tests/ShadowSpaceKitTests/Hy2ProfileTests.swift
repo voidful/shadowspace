@@ -67,11 +67,21 @@ final class Hy2ProfileTests: XCTestCase {
         XCTAssertEqual(b["password"] as? String, "fixture")
     }
 
+    /// pinSHA256 是整張憑證的指紋，sing-box 無法驗證：必須交給 Xray，不可降級成略過驗證。
     func testWholeCertificatePinCannotDegradeToInsecureURI() throws {
-        let uri = "hy2://fixture@home.example:443/?insecure=1&pinSHA256=ab:cd#home-hy2"
-        XCTAssertNil(URIParser.parse(uri))
-        XCTAssertTrue(URIParser.requiresHysteriaCertificate(uri))
-        XCTAssertTrue(SubscriptionManager.parseContent(uri, data: Data(uri.utf8)).isEmpty)
+        let uri = "hy2://fixture@home.example:443/?insecure=1&pinSHA256=AB:CD#home-hy2"
+        let node = try XCTUnwrap(URIParser.parse(uri))
+        XCTAssertFalse(node.insecure)
+        XCTAssertTrue(node.needsXray)
+        XCTAssertFalse(NativeEngineAdapter.isSupported(node))
+
+        let stream = XrayConfigBuilder.outbound(for: node, tag: "n", dialer: nil)["streamSettings"] as? [String: Any]
+        XCTAssertEqual((stream?["tlsSettings"] as? [String: Any])?["pinnedPeerCertSha256"] as? String, "abcd")
+
+        // 沒有 Xray 時整個節點不可用，而不是少做驗證硬連
+        let config = SingBoxConfigBuilder.build(nodes: [node], selectedID: node.id, settings: AppSettings(), mode: .global)
+        let outbounds = try XCTUnwrap(config.json["outbounds"] as? [[String: Any]])
+        XCTAssertFalse(outbounds.contains { $0["type"] as? String == "hysteria2" })
     }
 
     func testManualReimportRepairsLegacyTrustWithoutDuplicatingNode() throws {

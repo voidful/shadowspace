@@ -103,7 +103,7 @@ struct SettingsView: View {
         } header: {
             Text("引擎")
         } footer: {
-            Text("原生引擎純 Apple 框架、不依賴外部核心，支援 SS / Trojan / VLESS / SOCKS5（含 ws/wss），並支援 REALITY、XTLS Vision 與自建 TLS 1.3 偽裝瀏覽器指紋；尚不支援 Hysteria2 / TUIC / VMess / TUN——這些請改用 sing-box 引擎。")
+            Text("原生引擎純 Apple 框架、不依賴外部核心，支援 SS / Trojan / VLESS / SOCKS5（含 ws/wss），並支援 REALITY、XTLS Vision 與自建 TLS 1.3 偽裝瀏覽器指紋；尚不支援 Hysteria2 / TUIC / VMess / XHTTP / TUN——這些請改用 sing-box 引擎。")
                 .font(.caption).foregroundStyle(.secondary)
         }
 #endif
@@ -328,6 +328,9 @@ struct SettingsView: View {
                 Text(state.engineVersion ?? "尚未安裝")
                     .foregroundStyle(state.engineVersion == nil ? .red : .secondary)
             }
+            LabeledContent("Xray 版本") {
+                Text(state.xrayVersion ?? "尚未安裝").foregroundStyle(.secondary)
+            }
             HStack {
                 Button(state.engineVersion == nil ? "下載並安裝引擎" : "更新引擎") {
                     Task { await state.installOrUpdateEngine() }
@@ -375,7 +378,7 @@ struct SettingsView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
 #else
-            Text("核心引擎使用開源專案 sing-box（GPLv3），以獨立子程序方式執行。")
+            Text("核心引擎使用開源專案 sing-box（GPLv3）與 Xray-core（MPL-2.0），以獨立子程序方式執行。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             if let update = state.availableUpdate {

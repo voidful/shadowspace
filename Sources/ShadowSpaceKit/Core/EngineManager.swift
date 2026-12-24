@@ -1,6 +1,19 @@
+import CryptoKit
 import Foundation
 
-/// 管理 sing-box 子程序的生命週期，以及引擎二進位檔的尋找與下載。
+/// App 使用的外部核心。sing-box 負責分流、DNS、TUN 與大部分協議；
+/// Xray 只在有節點需要時啟動，替 sing-box 轉換它不支援的協議（見 XrayBridge）。
+enum EngineCore: String, CaseIterable {
+    case singbox = "sing-box"
+    case xray
+
+    /// 產生的設定用到 sing-box 1.14 的選項；更舊的版本視為沒有安裝，連線時會自動下載新版。
+    func supports(_ version: String) -> Bool {
+        self != .singbox || !UpdateChecker.isNewer("1.14.0", than: version)
+    }
+}
+
+/// 管理核心子程序的生命週期，以及引擎二進位檔的尋找與下載。
 /// 兩種執行路徑：
 /// - 一般模式：直接以子程序執行（系統代理）
 /// - TUN 模式：透過管理員授權以 root 執行；用「哨兵檔案 + 看門狗」控制停止，
@@ -9,6 +22,7 @@ final class EngineManager {
 
     enum EngineError: LocalizedError {
         case binaryNotFound
+        case xrayNotFound
         case checkFailed(String)
         case startFailed(String)
         case downloadFailed(String)
@@ -18,6 +32,8 @@ final class EngineManager {
             switch self {
             case .binaryNotFound:
                 return "找不到 sing-box 核心引擎"
+            case .xrayNotFound:
+                return "這個節點需要 Xray 核心。請到「設定」按「更新引擎」下載後再連線。"
             case .checkFailed(let msg):
                 return "設定檔驗證失敗：\(msg)"
             case .startFailed(let msg):
@@ -56,19 +72,24 @@ final class EngineManager {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
-    static var installedBinaryURL: URL { supportDir.appendingPathComponent("bin/sing-box") }
+    static func installedBinaryURL(_ core: EngineCore = .singbox) -> URL {
+        supportDir.appendingPathComponent("bin/\(core.rawValue)")
+    }
     static var sentinelURL: URL { supportDir.appendingPathComponent("tun.sentinel") }
     static var privilegedLogURL: URL { privilegedWorkDir.appendingPathComponent("engine.log") }
     static var helperScriptURL: URL { supportDir.appendingPathComponent("run-engine.sh") }
 
     private var process: Process?
+    private var xrayProcess: Process?
     private(set) var runMode: RunMode = .none
     /// 引擎輸出的 log 批次（從背景執行緒呼叫）。同一個 pipe/file chunk 合併通知，
     /// 避免高流量時為每一行建立 MainActor Task。
     var onLog: (([String]) -> Void)?
     /// 引擎意外退出時呼叫（從背景執行緒呼叫）
     var onUnexpectedExit: ((Int32) -> Void)?
-    private var expectingExit = false
+    /// 執行中、且我們沒有要求停止的子程序。結束時若還在名單內，就是意外結束。
+    private var liveProcesses: Set<ObjectIdentifier> = []
+    private let liveLock = NSLock()
     private var watchTimer: DispatchSourceTimer?
     private var logTailTimer: DispatchSourceTimer?
     private var logTailOffset: UInt64 = 0
@@ -91,43 +112,92 @@ final class EngineManager {
 
     // MARK: - 引擎二進位檔
 
-    /// 依序尋找：App 支援目錄（自動下載處）→ App bundle → 專案 vendor/ → Homebrew
-    static func findBinary() -> URL? {
-        var candidates: [URL] = [installedBinaryURL]
-        if let res = Bundle.main.resourceURL {
-            candidates.append(res.appendingPathComponent("bin/sing-box"))
-        }
-        candidates.append(URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-            .appendingPathComponent("vendor/sing-box"))
-        candidates.append(URL(fileURLWithPath: "/opt/homebrew/bin/sing-box"))
-        candidates.append(URL(fileURLWithPath: "/usr/local/bin/sing-box"))
-        return candidates.first { FileManager.default.isExecutableFile(atPath: $0.path) }
+    /// App 自己的核心：下載到支援目錄的，以及隨 App 內嵌的。
+    private static func ownBinaries(_ core: EngineCore) -> [URL] {
+        [installedBinaryURL(core), Bundle.main.resourceURL?.appendingPathComponent("bin/\(core.rawValue)")]
+            .compactMap { $0 }
+            .filter { FileManager.default.isExecutableFile(atPath: $0.path) }
     }
 
-    static func version() -> String? {
-        guard let bin = findBinary() else { return nil }
-        let (status, output) = runProcess(bin, ["version"])
-        guard status == 0 else { return nil }
-        let firstLine = output.split(whereSeparator: \.isNewline).first.map(String.init) ?? output
-        return firstLine.replacingOccurrences(of: "sing-box version ", with: "")
+    /// App 自己的核心取版本最新者——以前下載過的舊核心不可蓋過 App 更新時一併附上的新核心；
+    /// 都沒有時才找專案 vendor/ 與 Homebrew。
+    static func findBinary(_ core: EngineCore = .singbox) -> URL? {
+        let elsewhere = [
+            FileManager.default.currentDirectoryPath + "/vendor/\(core.rawValue)",
+            "/opt/homebrew/bin/\(core.rawValue)",
+            "/usr/local/bin/\(core.rawValue)",
+        ].map(URL.init(fileURLWithPath:)).filter { FileManager.default.isExecutableFile(atPath: $0.path) }
+        for candidates in [ownBinaries(core), elsewhere] {
+            let usable = candidates.compactMap { url in version(of: url).map { (url: url, version: $0) } }
+                .filter { core.supports($0.version) }
+            if let best = usable.max(by: { UpdateChecker.isNewer($1.version, than: $0.version) }) { return best.url }
+        }
+        return nil
+    }
+
+    static func version(_ core: EngineCore = .singbox) -> String? {
+        findBinary(core).flatMap(version(of:))
+    }
+
+    private static let versionCacheLock = NSLock()
+    private static var versionCache: [String: String] = [:]
+
+    /// 執行 `<核心> version` 取版本號（例 "1.14.11"）。檔案沒變就用快取，避免每次連線都多跑子程序。
+    private static func version(of binary: URL) -> String? {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: binary.path)
+        let modified = (attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let key = "\(binary.path)|\(attributes?[.size] ?? 0)|\(modified)"
+        versionCacheLock.lock()
+        let cached = versionCache[key]
+        versionCacheLock.unlock()
+        if let cached { return cached }
+
+        let (status, output) = runProcess(binary, ["version"])
+        guard status == 0, let value = parseVersion(output) else { return nil }
+        versionCacheLock.lock()
+        versionCache[key] = value
+        versionCacheLock.unlock()
+        return value
+    }
+
+    /// "sing-box version 1.14.11" 與 "Xray 26.12.22 (Xray, …)" 都取第一個數字開頭的字
+    static func parseVersion(_ output: String) -> String? {
+        output.split(whereSeparator: \.isNewline).first?
+            .split(separator: " ").first { $0.first?.isNumber == true }.map(String.init)
     }
 
     /// 清掉先前殘留的引擎子程序（上次強制結束/閃退時可能留下的孤兒），避免新引擎啟動時埠衝突。
-    /// 只殺「我們自己安裝目錄下」那支 sing-box，比對完整安裝路徑，不動使用者其他用途的 sing-box。
+    /// 只殺 App 自己的核心，比對完整路徑，不動使用者其他用途的 sing-box / Xray。
     /// 註：TUN/特權模式的 root 引擎由「哨兵 + 看門狗」自行收掉（pkill 以一般權限殺不掉 root 程序）。
     static func killOrphans() {
-        runProcess(URL(fileURLWithPath: "/usr/bin/pkill"), ["-f", installedBinaryURL.path])
+        for binary in EngineCore.allCases.flatMap(ownBinaries) {
+            runProcess(URL(fileURLWithPath: "/usr/bin/pkill"),
+                       ["-f", "^" + NSRegularExpression.escapedPattern(for: binary.path)])
+        }
     }
 
     // MARK: - 一般模式啟動
 
-    func start(configData: Data) throws {
+    func start(configData: Data, xray: XrayLaunch? = nil) throws {
         Self.killOrphans()   // 先清掉孤兒引擎，避免埠衝突導致「開不起來」
         let bin = try prepare(configData: configData)
+        try startXray(xray)
+        do {
+            process = try launch(bin, ["run", "-c", Self.configURL.path, "-D", Self.workDir.path])
+        } catch {
+            stopXray()
+            throw error
+        }
+        runMode = .process
+    }
 
+    /// 啟動子程序並把輸出接到日誌；意外結束時通知 onUnexpectedExit。
+    private func launch(_ bin: URL, _ arguments: [String], stdin: Data? = nil, logPrefix: String = "") throws -> Process {
         let proc = Process()
         proc.executableURL = bin
-        proc.arguments = ["run", "-c", Self.configURL.path, "-D", Self.workDir.path]
+        proc.arguments = arguments
+        let input = stdin.map { _ in Pipe() }
+        if let input { proc.standardInput = input }
 
         let pipe = Pipe()
         proc.standardOutput = pipe
@@ -142,31 +212,112 @@ final class EngineManager {
                 let lineData = buffer.prefix(upTo: nl)
                 buffer.removeSubrange(...nl)
                 if let line = String(data: lineData, encoding: .utf8), !line.isEmpty {
-                    lines.append(line)
+                    lines.append(logPrefix + line)
                 }
             }
             if !lines.isEmpty { self?.enqueueLogs(lines) }
         }
-        expectingExit = false
+        setLive(proc, true)
         proc.terminationHandler = { [weak self] p in
             pipe.fileHandleForReading.readabilityHandler = nil
-            guard let self, !self.expectingExit else { return }
+            guard let self, self.setLive(p, false) else { return }
             self.onUnexpectedExit?(p.terminationStatus)
         }
         do {
             try proc.run()
         } catch {
+            setLive(proc, false)
             throw EngineError.startFailed(error.localizedDescription)
         }
-        process = proc
-        runMode = .process
+        Self.feed(input, stdin)
+        return proc
+    }
+
+    /// 登記或移除子程序；回傳移除前是否在名單內。
+    @discardableResult
+    private func setLive(_ proc: Process, _ live: Bool) -> Bool {
+        liveLock.lock()
+        defer { liveLock.unlock() }
+        if live { return liveProcesses.insert(ObjectIdentifier(proc)).inserted }
+        return liveProcesses.remove(ObjectIdentifier(proc)) != nil
+    }
+
+    /// 把資料寫進子程序的 stdin 並關閉。子程序若提早結束，寫入會觸發 SIGPIPE 讓整個 App 終止，所以先關掉。
+    static func feed(_ input: Pipe?, _ data: Data?) {
+        guard let handle = input?.fileHandleForWriting, let data else { return }
+        _ = fcntl(handle.fileDescriptor, F_SETNOSIGPIPE, 1)
+        try? handle.write(contentsOf: data)
+        try? handle.close()
+    }
+
+    // MARK: - Xray 協議轉接
+
+    /// 已通過檢查、可以直接啟動的 Xray。設定含節點密鑰，只經 stdin 傳入，不寫到磁碟。
+    struct XrayLaunch {
+        let binary: URL
+        let config: Data
+    }
+
+    /// 逐一剔除 Xray 不接受的節點，直到設定可以載入。
+    /// Xray 只要有一個節點格式錯誤就會拒絕整份設定，不能讓一個壞節點拖垮其他節點。
+    /// 回傳可用的設定（全數剔除時為 nil）與「節點 → 錯誤原因」。
+    static func prepareXray(binary: URL, nodes: [ProxyNode], bridge: XrayBridge,
+                            defaultFingerprint: String?) -> (launch: XrayLaunch?, rejected: [UUID: String]) {
+        var remaining = nodes
+        var rejected: [UUID: String] = [:]
+        while !remaining.isEmpty {
+            let config = XrayConfigBuilder.build(nodes: remaining, bridge: bridge, defaultFingerprint: defaultFingerprint)
+            guard let data = try? JSONSerialization.data(withJSONObject: config, options: [.sortedKeys]) else { break }
+            let (status, output) = runProcess(binary, ["run", "-test", "-c", "stdin:"], stdin: data)
+            if status == 0 { return (XrayLaunch(binary: binary, config: data), rejected) }
+            let reason = output.split(whereSeparator: \.isNewline).last.map(String.init) ?? "Xray 無法載入設定"
+            guard let bad = remaining.first(where: { reason.contains(XrayConfigBuilder.outboundTag($0)) }) else {
+                for node in remaining { rejected[node.id] = reason }
+                break
+            }
+            rejected[bad.id] = reason
+            remaining.removeAll { $0.id == bad.id }
+        }
+        return (nil, rejected)
+    }
+
+    private func startXray(_ xray: XrayLaunch?) throws {
+        guard let xray else { return }
+        xrayProcess = try launch(xray.binary, ["run", "-c", "stdin:"], stdin: xray.config, logPrefix: "[Xray] ")
+    }
+
+    private func stopXray() {
+        guard let proc = xrayProcess else { return }
+        xrayProcess = nil
+        terminate(proc)
+    }
+
+    /// 先送 SIGTERM 讓核心優雅退出，3 秒內沒結束才強制終止。
+    private func terminate(_ proc: Process) {
+        setLive(proc, false)
+        guard proc.isRunning else { return }
+        proc.terminate()
+        let deadline = Date().addingTimeInterval(3)
+        while proc.isRunning && Date() < deadline { usleep(50_000) }
+        if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
     }
 
     // MARK: - TUN 特權模式啟動
 
-    func startPrivileged(configData: Data) throws {
+    func startPrivileged(configData: Data, xray: XrayLaunch? = nil) throws {
         Self.killOrphans()   // 清掉非特權的孤兒引擎（root 引擎由看門狗自收）
         let bin = try prepare(configData: configData)
+        // Xray 只在本機轉換協議，不需要管理員權限
+        try startXray(xray)
+        do {
+            try startPrivilegedSingBox(bin)
+        } catch {
+            stopXray()
+            throw error
+        }
+    }
+
+    private func startPrivilegedSingBox(_ bin: URL) throws {
         let work = Self.privilegedWorkDir
         let pidFile = work.appendingPathComponent("engine.pid")
         try? FileManager.default.removeItem(at: pidFile)
@@ -220,6 +371,7 @@ final class EngineManager {
     /// 共用前置：找引擎、寫設定檔、跑 sing-box check 取得明確錯誤
     private func prepare(configData: Data) throws -> URL {
         guard let bin = Self.findBinary() else { throw EngineError.binaryNotFound }
+        try RuleSetSeed.writeEmptyFiles()
         try configData.write(to: Self.configURL)
         let (checkStatus, checkOutput) = Self.runProcess(bin, ["check", "-c", Self.configURL.path])
         guard checkStatus == 0 else {
@@ -237,17 +389,7 @@ final class EngineManager {
         case .none:
             break
         case .process:
-            if let proc = process, proc.isRunning {
-                expectingExit = true
-                proc.terminate() // SIGTERM，sing-box 會優雅退出
-                let deadline = Date().addingTimeInterval(3)
-                while proc.isRunning && Date() < deadline {
-                    usleep(50_000)
-                }
-                if proc.isRunning {
-                    kill(proc.processIdentifier, SIGKILL)
-                }
-            }
+            if let proc = process { terminate(proc) }
             process = nil
         case .privileged(let pid):
             // 刪哨兵 → root 看門狗收掉引擎，不需再次授權
@@ -260,6 +402,7 @@ final class EngineManager {
                 enqueueLogs(["[warn] 引擎仍在執行（PID \(pid)），請手動結束 sing-box"])
             }
         }
+        stopXray()
         runMode = .none
     }
 
@@ -354,9 +497,15 @@ final class EngineManager {
 
     @discardableResult
     static func runProcess(_ url: URL, _ args: [String]) -> (Int32, String) {
+        runProcess(url, args, stdin: nil)
+    }
+
+    static func runProcess(_ url: URL, _ args: [String], stdin: Data?) -> (Int32, String) {
         let proc = Process()
         proc.executableURL = url
         proc.arguments = args
+        let input = stdin.map { _ in Pipe() }
+        if let input { proc.standardInput = input }
         let pipe = Pipe()
         proc.standardOutput = pipe
         proc.standardError = pipe
@@ -365,29 +514,108 @@ final class EngineManager {
         } catch {
             return (-1, error.localizedDescription)
         }
+        feed(input, stdin)
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
         return (proc.terminationStatus, String(data: data, encoding: .utf8) ?? "")
     }
 }
 
-// MARK: - 引擎下載安裝
+// MARK: - 規則集起始檔
 
-/// 從 GitHub Releases 抓最新的 sing-box 官方二進位檔，新手不用碰終端機。
-enum EngineInstaller {
-
-    static func archSuffix() -> String {
-        #if arch(arm64)
-        return "arm64"
-        #else
-        return "amd64"
-        #endif
+/// sing-box 在沒有快取、又下載不到規則集時會拒絕啟動，所以每個規則集都要附一個本機起始檔。
+enum RuleSetSeed {
+    /// 常用規則集隨 App 內嵌（見 scripts/fetch-engines.sh）；其餘先用空白規則集，連線後 sing-box 會立刻更新。
+    static func path(tag: String, format: String) -> String {
+        [Bundle.main.resourceURL?.path, FileManager.default.currentDirectoryPath + "/vendor"]
+            .compactMap { $0.map { "\($0)/rules/\(tag).srs" } }
+            .first { format == "binary" && FileManager.default.fileExists(atPath: $0) }
+            ?? emptyFile(format).path
     }
 
-    /// 回傳安裝後的版本字串
-    static func installLatest(progress: @escaping @Sendable (String) -> Void) async throws -> String {
-        progress("正在查詢最新版本…")
-        var apiReq = URLRequest(url: URL(string: "https://api.github.com/repos/SagerNet/sing-box/releases/latest")!)
+    private static func emptyFile(_ format: String) -> URL {
+        EngineManager.supportDir.appendingPathComponent(format == "binary" ? "empty.srs" : "empty.json")
+    }
+
+    static func writeEmptyFiles() throws {
+        // sing-box rule-set compile 對空白規則集的輸出
+        try Data(base64Encoded: "U1JTAXjaYgAEAAD//wABAAE=")!.write(to: emptyFile("binary"))
+        try Data(#"{"version":1,"rules":[]}"#.utf8).write(to: emptyFile("source"))
+    }
+}
+
+// MARK: - 本機連接埠
+
+enum LoopbackPorts {
+    /// 向系統要 count 個目前沒人用的本機連接埠（TCP 與 UDP 都可用，SOCKS 兩者都需要）。
+    /// 全部占住後才一起釋放，確保彼此不重複。
+    static func allocate(_ count: Int) throws -> [Int] {
+        var sockets: [Int32] = []
+        defer { sockets.forEach { close($0) } }
+        var ports: [Int] = []
+        for _ in 0..<(count + 32) where ports.count < count {   // 多試幾次：TCP 可用但 UDP 被占的埠要跳過
+            let (tcp, port) = bindLoopback(SOCK_STREAM, port: 0)
+            guard tcp >= 0 else { break }
+            sockets.append(tcp)
+            let (udp, _) = bindLoopback(SOCK_DGRAM, port: port)
+            guard udp >= 0 else { continue }
+            sockets.append(udp)
+            ports.append(Int(port))
+        }
+        guard ports.count == count else {
+            throw EngineManager.EngineError.startFailed("無法取得足夠的本機連接埠")
+        }
+        return ports
+    }
+
+    private static func bindLoopback(_ type: Int32, port: UInt16) -> (fd: Int32, port: UInt16) {
+        let fd = socket(AF_INET, type, 0)
+        guard fd >= 0 else { return (-1, 0) }
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = port.bigEndian
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let ok = withUnsafeMutablePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, length) == 0 && getsockname(fd, $0, &length) == 0
+            }
+        }
+        guard ok else { close(fd); return (-1, 0) }
+        return (fd, UInt16(bigEndian: address.sin_port))
+    }
+}
+
+// MARK: - 引擎下載安裝
+
+/// 從 GitHub Releases 抓最新的官方核心，新手不用碰終端機。
+enum EngineInstaller {
+
+    private struct Source {
+        let repo: String
+        let assetSuffix: String
+    }
+
+    private static func source(_ core: EngineCore) -> Source {
+        #if arch(arm64)
+        let (singbox, xray) = ("arm64", "arm64-v8a")
+        #else
+        let (singbox, xray) = ("amd64", "64")
+        #endif
+        switch core {
+        case .singbox: return Source(repo: "SagerNet/sing-box", assetSuffix: "darwin-\(singbox).tar.gz")
+        case .xray: return Source(repo: "XTLS/Xray-core", assetSuffix: "macos-\(xray).zip")
+        }
+    }
+
+    /// 安裝指定核心的最新版；App 已有相同或更新的版本就略過。回傳目前版本。
+    @discardableResult
+    static func installLatest(_ core: EngineCore = .singbox,
+                              progress: @escaping @Sendable (String) -> Void) async throws -> String {
+        let source = source(core)
+        progress("正在查詢 \(core.rawValue) 最新版本…")
+        var apiReq = URLRequest(url: URL(string: "https://api.github.com/repos/\(source.repo)/releases/latest")!)
         apiReq.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         let (apiData, apiResp) = try await URLSession.shared.data(for: apiReq)
         guard (apiResp as? HTTPURLResponse)?.statusCode == 200,
@@ -396,18 +624,25 @@ enum EngineInstaller {
               let assets = release["assets"] as? [[String: Any]] else {
             throw EngineManager.EngineError.downloadFailed("無法取得版本資訊（GitHub API）")
         }
-
-        let wantedSuffix = "darwin-\(archSuffix()).tar.gz"
-        guard let asset = assets.first(where: { ($0["name"] as? String)?.hasSuffix(wantedSuffix) == true }),
-              let urlString = asset["browser_download_url"] as? String,
-              let url = URL(string: urlString) else {
-            throw EngineManager.EngineError.downloadFailed("找不到 macOS \(archSuffix()) 版本的下載檔")
+        let latest = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+        if let current = EngineManager.version(core), !UpdateChecker.isNewer(latest, than: current) {
+            return current
         }
 
-        progress("正在下載 \(tag)…")
+        guard let asset = assets.first(where: { ($0["name"] as? String)?.hasSuffix(source.assetSuffix) == true }),
+              let urlString = asset["browser_download_url"] as? String,
+              let url = URL(string: urlString),
+              let digest = asset["digest"] as? String, digest.hasPrefix("sha256:") else {
+            throw EngineManager.EngineError.downloadFailed("找不到 \(core.rawValue) 的 macOS 版本或其校驗碼")
+        }
+
+        progress("正在下載 \(core.rawValue) \(tag)…")
         let (tmpFile, dlResp) = try await URLSession.shared.download(from: url)
         guard (dlResp as? HTTPURLResponse)?.statusCode == 200 else {
-            throw EngineManager.EngineError.downloadFailed("下載失敗（HTTP \((dlResp as? HTTPURLResponse)?.statusCode ?? -1))")
+            throw EngineManager.EngineError.downloadFailed("下載失敗（HTTP \((dlResp as? HTTPURLResponse)?.statusCode ?? -1)）")
+        }
+        guard try sha256(of: tmpFile) == digest.dropFirst("sha256:".count) else {
+            throw EngineManager.EngineError.downloadFailed("檔案校驗不符，已捨棄下載內容")
         }
 
         progress("正在解壓縮…")
@@ -416,19 +651,20 @@ enum EngineInstaller {
         try FileManager.default.createDirectory(at: extractDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: extractDir) }
 
+        // macOS 的 tar（bsdtar）同時能解 .tar.gz 與 .zip
         let (tarStatus, tarOutput) = EngineManager.runProcess(
             URL(fileURLWithPath: "/usr/bin/tar"),
-            ["-xzf", tmpFile.path, "-C", extractDir.path]
+            ["-xf", tmpFile.path, "-C", extractDir.path]
         )
         guard tarStatus == 0 else {
             throw EngineManager.EngineError.downloadFailed("解壓縮失敗：\(tarOutput)")
         }
 
-        guard let binURL = findFile(named: "sing-box", under: extractDir) else {
-            throw EngineManager.EngineError.downloadFailed("壓縮檔內找不到 sing-box 執行檔")
+        guard let binURL = findFile(named: core.rawValue, under: extractDir) else {
+            throw EngineManager.EngineError.downloadFailed("壓縮檔內找不到 \(core.rawValue) 執行檔")
         }
 
-        let dest = EngineManager.installedBinaryURL
+        let dest = EngineManager.installedBinaryURL(core)
         try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(),
                                                 withIntermediateDirectories: true)
         if FileManager.default.fileExists(atPath: dest.path) {
@@ -440,7 +676,12 @@ enum EngineInstaller {
         EngineManager.runProcess(URL(fileURLWithPath: "/usr/bin/xattr"), ["-c", dest.path])
 
         progress("安裝完成")
-        return EngineManager.version() ?? tag
+        return EngineManager.version(core) ?? latest
+    }
+
+    private static func sha256(of file: URL) throws -> String {
+        SHA256.hash(data: try Data(contentsOf: file, options: .mappedIfSafe))
+            .map { String(format: "%02x", $0) }.joined()
     }
 
     private static func findFile(named name: String, under dir: URL) -> URL? {

@@ -26,13 +26,16 @@ if [ "$IDENTITY" = "-" ]; then
   TS=()   # ad-hoc 不能加時間戳
 fi
 
-# 1) 先簽內嵌的執行檔（sing-box）—— 必須在簽 App 本體之前
+# 1) 先簽內嵌的執行檔（sing-box、xray）—— 必須在簽 App 本體之前
 if [ -d "$APP/Contents/Resources/bin" ]; then
   while IFS= read -r bin; do
     echo "→ 簽署核心：${bin#"$APP/"}"
+    name="$(basename "$bin")"
+    ENT=()   # Xray 不需要任何例外權限
+    if [ "$name" = "sing-box" ]; then ENT=(--entitlements "$CORE_ENT"); fi
     codesign "${COMMON[@]}" ${TS[@]+"${TS[@]}"} \
-      --identifier "com.voidful.shadowspace.singbox" \
-      --entitlements "$CORE_ENT" --sign "$IDENTITY" "$bin"
+      --identifier "com.voidful.shadowspace.${name//-/}" \
+      ${ENT[@]+"${ENT[@]}"} --sign "$IDENTITY" "$bin"
   done < <(find "$APP/Contents/Resources/bin" -type f)
 fi
 

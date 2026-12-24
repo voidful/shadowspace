@@ -1,10 +1,11 @@
+import CryptoKit
 import Foundation
 
 /// 抓取與解析訂閱連結（base64 節點清單格式）。
 enum SubscriptionManager {
 
     /// 預設拉取 User-Agent。機場常依 UA 決定回傳格式，送 sing-box 可拿到最完整的設定。
-    static let defaultUserAgent = "sing-box/1.13.13"
+    static let defaultUserAgent = "sing-box/1.14.11"
 
     enum SubError: LocalizedError {
         case badURL
@@ -24,9 +25,12 @@ enum SubscriptionManager {
         var nodes: [ProxyNode]
         var userInfo: String?
         var suggestedName: String?
+        var announcement: String?
     }
 
-    static func fetch(urlString: String, userAgent: String = defaultUserAgent) async throws -> FetchResult {
+    /// deviceID 只有在面板回報「有裝置數限制」時才會送出（見 deviceHeaders）。
+    static func fetch(urlString: String, userAgent: String = defaultUserAgent,
+                      deviceID: String? = nil) async throws -> FetchResult {
         guard let url = URL(string: urlString.trimmingCharacters(in: .whitespacesAndNewlines)),
               let scheme = url.scheme, ["http", "https"].contains(scheme.lowercased()) else {
             throw SubError.badURL
@@ -36,18 +40,15 @@ enum SubscriptionManager {
         req.setValue(userAgent.isEmpty ? defaultUserAgent : userAgent, forHTTPHeaderField: "User-Agent")
         req.timeoutInterval = 20
 
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await URLSession.shared.data(for: req)
-        } catch {
-            throw SubError.fetchFailed(error.localizedDescription)
-        }
-        guard let http = response as? HTTPURLResponse else {
-            throw SubError.fetchFailed("伺服器無回應")
+        var (data, http) = try await load(req)
+        if let deviceID, let host = url.host, requiresDeviceID(http) {
+            for (field, value) in deviceHeaders(deviceID: deviceID, host: host) {
+                req.setValue(value, forHTTPHeaderField: field)
+            }
+            (data, http) = try await load(req)
         }
         guard http.statusCode == 200 else {
-            throw SubError.fetchFailed("HTTP \(http.statusCode)")
+            throw SubError.fetchFailed(deviceRejection(http) ?? "HTTP \(http.statusCode)")
         }
         guard let text = String(data: data, encoding: .utf8) else {
             throw SubError.fetchFailed("回應內容無法解碼")
@@ -58,10 +59,62 @@ enum SubscriptionManager {
 
         let userInfo = http.value(forHTTPHeaderField: "subscription-userinfo")
 
-        // 訂閱名稱：content-disposition 檔名 > 主機名
-        let name = http.value(forHTTPHeaderField: "content-disposition")
-            .flatMap(filename(fromContentDisposition:)) ?? url.host
-        return FetchResult(nodes: nodes, userInfo: userInfo, suggestedName: name)
+        // 訂閱名稱：profile-title > content-disposition 檔名 > 主機名
+        let name = headerText(http.value(forHTTPHeaderField: "profile-title"))
+            ?? http.value(forHTTPHeaderField: "content-disposition").flatMap(filename(fromContentDisposition:))
+            ?? url.host
+        return FetchResult(nodes: nodes, userInfo: userInfo, suggestedName: name,
+                           announcement: headerText(http.value(forHTTPHeaderField: "announce")))
+    }
+
+    private static func load(_ req: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        do {
+            let (data, response) = try await URLSession.shared.data(for: req)
+            guard let http = response as? HTTPURLResponse else { throw SubError.fetchFailed("伺服器無回應") }
+            return (data, http)
+        } catch let error as SubError {
+            throw error
+        } catch {
+            throw SubError.fetchFailed(error.localizedDescription)
+        }
+    }
+
+    /// 面板可用 `base64:` 前綴傳送含中文的標頭。
+    static func headerText(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let text = value.hasPrefix("base64:") ? Base64Util.decodeString(String(value.dropFirst("base64:".count))) : value
+        let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    // MARK: - 裝置數限制（3x-ui / Remnawave 的 X-HWID）
+
+    private static func flag(_ http: HTTPURLResponse, _ field: String) -> Bool {
+        http.value(forHTTPHeaderField: field)?.lowercased() == "true"
+    }
+
+    static func requiresDeviceID(_ http: HTTPURLResponse) -> Bool {
+        flag(http, "X-Hwid-Active") || flag(http, "X-Hwid-Not-Supported")
+    }
+
+    /// 識別碼是安裝時產生的亂數，再依訂閱主機雜湊：同一面板看到固定值，不同機場之間無法比對出同一台 Mac。
+    static func deviceHeaders(deviceID: String, host: String) -> [String: String] {
+        let digest = SHA256.hash(data: Data("\(deviceID)|\(host.lowercased())".utf8))
+        let version = ProcessInfo.processInfo.operatingSystemVersion
+        return [
+            "X-HWID": digest.prefix(16).map { String(format: "%02x", $0) }.joined(),
+            "X-Device-OS": "macOS",
+            "X-Ver-OS": "\(version.majorVersion).\(version.minorVersion)",
+            "X-Device-Model": "Mac",
+        ]
+    }
+
+    private static func deviceRejection(_ http: HTTPURLResponse) -> String? {
+        if flag(http, "X-Hwid-Blocked") { return "此裝置已被面板封鎖" }
+        if flag(http, "X-Hwid-Max-Devices-Reached") || flag(http, "X-Hwid-Limit") {
+            return "已達訂閱的裝置數上限，請在面板移除不用的裝置"
+        }
+        return nil
     }
 
     /// 從 content-disposition 標頭取檔名：filename*=UTF-8''（RFC 5987 百分比編碼）優先，其次 filename=。

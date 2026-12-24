@@ -1,12 +1,12 @@
 import Foundation
 
 /// 解析 Shadowrocket 風格的分享連結：
-/// ss:// vmess:// vless:// trojan:// hysteria2:// (hy2://) tuic:// socks://
+/// ss:// vmess:// vless:// trojan:// hysteria2:// (hy2://) tuic:// socks:// wireguard:// (wg://) masque://
 /// 以及 base64 包裝的多行訂閱內容。
 enum URIParser {
 
     /// 支援的分享連結協議清單（UI 說明與匯入失敗訊息共用，避免各處手抄漂移）。
-    static let supportedSchemesText = "ss:// vmess:// vless:// trojan:// hysteria2:// tuic:// socks:// anytls://"
+    static let supportedSchemesText = "ss:// vmess:// vless:// trojan:// hysteria2:// tuic:// socks:// anytls:// wireguard:// masque://"
 
     /// App Store 版（原生 NetworkExtension）支援的協議子集。
     static let appStoreSupportedSchemesText = "ss:// trojan:// vless:// socks://"
@@ -18,6 +18,8 @@ enum URIParser {
         var userinfo: String?
         var host: String = ""
         var port: Int = 0
+        /// Hysteria 2 可在連接埠後面接跳躍範圍：`host:443,20000-30000`
+        var extraPorts: String?
         var query: [String: String] = [:]
         var fragment: String?
     }
@@ -46,13 +48,13 @@ enum URIParser {
                 parts.query[key] = value
             }
         }
-        // 切掉 host 後的路徑（僅用於分隔，內容不需保留）
-        if let slash = rest.firstIndex(of: "/") {
-            rest = String(rest[..<slash])
-        }
         if let at = rest.lastIndex(of: "@") {
             parts.userinfo = String(rest[..<at])
             rest = String(rest[rest.index(after: at)...])
+        }
+        // 切掉 host 後的路徑。要在取出 userinfo 之後做：WireGuard 金鑰是 base64，本身可能含「/」
+        if let slash = rest.firstIndex(of: "/") {
+            rest = String(rest[..<slash])
         }
         // host[:port]，支援 [IPv6]
         if rest.hasPrefix("["), let close = rest.firstIndex(of: "]") {
@@ -63,7 +65,9 @@ enum URIParser {
             }
         } else if let colon = rest.lastIndex(of: ":") {
             parts.host = String(rest[..<colon])
-            parts.port = Int(rest[rest.index(after: colon)...].prefix(while: \.isNumber)) ?? 0
+            let portText = rest[rest.index(after: colon)...]
+            parts.port = Int(portText.prefix(while: \.isNumber)) ?? 0
+            if portText.contains(where: { $0 == "," || $0 == "-" }) { parts.extraPorts = String(portText) }
         } else {
             parts.host = rest
         }
@@ -87,6 +91,8 @@ enum URIParser {
         case "tuic": return parseTUIC(s)
         case "socks", "socks5": return parseSOCKS(s)
         case "anytls": return parseAnyTLS(s)
+        case "wireguard", "wg": return parseWireGuard(s)
+        case "masque": return parseMASQUE(s)
         default: return nil
         }
     }
@@ -169,6 +175,21 @@ enum URIParser {
         )
         node.method = pair.0
         node.password = pair.1
+
+        // 3x-ui 的 SS 可以疊傳輸層與 TLS；TCP 的 HTTP 偽裝則以 SIP002 的 obfs-local 外掛表示。
+        var q = parts.query
+        q["obfs"] = nil
+        let plugin = (q["plugin"] ?? "").split(separator: ";").map(String.init)
+        if plugin.first == "obfs-local", plugin.contains("obfs=http") {
+            q["type"] = "tcp"
+            q["headerType"] = "http"
+            q["host"] = plugin.first { $0.hasPrefix("obfs-host=") }.map { String($0.dropFirst("obfs-host=".count)) }
+        }
+        applyTLS(&node, query: q, parts: parts, defaultTLS: false)
+        applyTransport(&node, query: q)
+        applyXrayParams(&node, query: q)
+        // sing-box 的 Shadowsocks 沒有 TLS 與傳輸層選項，疊了任何一種都交給 Xray
+        if node.xray == nil, node.tls || node.network != nil { node.xray = ["type": node.network ?? "tcp"] }
         return node
     }
 
@@ -189,6 +210,8 @@ enum URIParser {
         var sni: String?
         var alpn: String?
         var fp: String?
+        var pbk: String?
+        var sid: String?
     }
 
     /// 兼容 Int 與 String 兩種寫法的數值欄位（機場輸出不統一）
@@ -214,8 +237,8 @@ enum URIParser {
               json.port.intValue > 0 else { return nil }
 
         let net = (json.net ?? "tcp").lowercased()
-        // mKCP / QUIC 傳輸 sing-box 不支援，直接略過
-        if net == "kcp" || net == "quic" { return nil }
+        // QUIC 傳輸已被 Xray 移除，sing-box 的版本也不相容，直接略過
+        if net == "quic" { return nil }
 
         var node = ProxyNode(
             name: json.ps ?? "\(json.add):\(json.port.intValue)",
@@ -224,8 +247,13 @@ enum URIParser {
         node.uuid = json.id
         node.alterId = json.aid?.intValue ?? 0
         node.security = (json.scy?.isEmpty == false) ? json.scy : "auto"
-        node.tls = (json.tls?.lowercased() == "tls")
+        let isReality = json.tls?.lowercased() == "reality" && json.pbk?.isEmpty == false
+        node.tls = isReality || json.tls?.lowercased() == "tls"
         node.fingerprint = json.fp?.isEmpty == false ? json.fp : nil
+        if isReality {
+            node.realityPublicKey = json.pbk
+            node.realityShortID = json.sid
+        }
         if node.tls {
             node.sni = json.sni?.isEmpty == false ? json.sni : (json.host?.isEmpty == false ? json.host : nil)
             if let alpn = json.alpn, !alpn.isEmpty {
@@ -245,9 +273,38 @@ enum URIParser {
             node.wsPath = json.path?.isEmpty == false ? json.path : nil
             node.wsHost = json.host?.isEmpty == false ? json.host : nil
         default:
-            break // tcp
+            // xhttp / kcp / httpupgrade / tcp：欄位名稱與其他協議的 query 相同
+            applyTransport(&node, query: vmessQuery(data, net: net))
         }
+        applyXrayParams(&node, query: vmessQuery(data, net: net))
         return node
+    }
+
+    /// 把 VMess 的 JSON 欄位攤成 query，與其他協議共用解析。
+    /// `type` 在 VMess 是偽裝類型（kcp / tcp）或 XHTTP 模式；XHTTP 的進階欄位則直接放在最外層。
+    private static func vmessQuery(_ data: Data, net: String) -> [String: String] {
+        let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        var q: [String: String] = [:]
+        for (key, value) in object {
+            if let text = value as? String { q[key] = text } else if let number = value as? NSNumber { q[key] = number.stringValue }
+        }
+        let kind = q["type"]
+        q["type"] = net
+        switch net {
+        case "xhttp":
+            q["mode"] = q["mode"] ?? kind
+            let nested = object.filter { ["xmux", "downloadSettings", "headers"].contains($0.key) }
+            if !nested.isEmpty, let json = try? JSONSerialization.data(withJSONObject: nested, options: [.sortedKeys]) {
+                q["extra"] = String(decoding: json, as: UTF8.self)
+            }
+        case "kcp":
+            q["headerType"] = kind
+            q["seed"] = q["path"]
+        case "tcp":
+            q["headerType"] = kind
+        default: break
+        }
+        return q
     }
 
     // MARK: - VLESS
@@ -286,6 +343,7 @@ enum URIParser {
         }
         applyTransport(&node, query: q)
         node.alpn = parts.alpnList
+        applyXrayParams(&node, query: q)
         return node
     }
 
@@ -326,30 +384,17 @@ enum URIParser {
             proto: .trojan, server: parts.host, port: parts.port
         )
         node.password = pw.removingPercentEncoding ?? pw
-        node.tls = true
         let q = parts.query
-        node.sni = parts.sniValue
-        node.insecure = parts.insecureFlag
-        node.fingerprint = q["fp"]?.isEmpty == false ? q["fp"] : nil
-        node.alpn = parts.alpnList
+        applyTLS(&node, query: q, parts: parts, defaultTLS: true)
         applyTransport(&node, query: q)
+        applyXrayParams(&node, query: q)
         return node
     }
 
     // MARK: - Hysteria2
 
-    static func requiresHysteriaCertificate(_ raw: String) -> Bool {
-        guard let parts = splitURI(raw), ["hy2", "hysteria2"].contains(parts.scheme) else { return false }
-        return hasCertificatePin(parts)
-    }
-
-    private static func hasCertificatePin(_ parts: URIParts) -> Bool {
-        // Hysteria pins the whole DER certificate. sing-box pins the public key.
-        parts.query.keys.contains { $0.lowercased() == "pinsha256" }
-    }
-
     static func parseHysteria2(_ raw: String) -> ProxyNode? {
-        guard let parts = splitURI(raw), parts.port > 0, !hasCertificatePin(parts) else { return nil }
+        guard let parts = splitURI(raw), parts.port > 0 else { return nil }
         var node = ProxyNode(
             name: parts.displayName,
             proto: .hysteria2, server: parts.host, port: parts.port
@@ -357,13 +402,24 @@ enum URIParser {
         let ui = parts.userinfo ?? ""
         node.password = ui.removingPercentEncoding ?? ui
         node.tls = true
-        let q = parts.query
+        var q = parts.query
         node.sni = parts.sniValue
         node.insecure = parts.insecureFlag
         if let obfs = q["obfs"], !obfs.isEmpty {
             node.obfs = obfs
             node.obfsPassword = q["obfs-password"]
+            if obfs == "gecko", let low = q["minPacketSize"].flatMap(Int.init),
+               let high = q["maxPacketSize"].flatMap(Int.init), low > 0, low <= high, high <= 2048 {
+                node.obfsPacketSize = "\(low)-\(high)"
+            }
         }
+        node.hopPorts = q["mport"]?.isEmpty == false ? q["mport"] : parts.extraPorts
+        // 這是整張憑證的指紋。sing-box 只能釘公鑰，所以有指紋的節點交給 Xray 驗證，不降級成略過驗證。
+        if let pin = q.first(where: { $0.key.lowercased() == "pinsha256" })?.value {
+            q["pcs"] = pin.replacingOccurrences(of: ":", with: "").lowercased()
+            node.insecure = false
+        }
+        applyXrayParams(&node, query: q)
         return node
     }
 
@@ -388,7 +444,48 @@ enum URIParser {
         if let cc = q["congestion_control"], !cc.isEmpty {
             node.congestionControl = cc
         }
+        if let relay = q["udp_relay_mode"], ["native", "quic"].contains(relay) { node.udpRelayMode = relay }
         node.alpn = parts.alpnList
+        return node
+    }
+
+    // MARK: - WireGuard
+
+    /// wireguard://私鑰@host:port?publickey=&address=&presharedkey=&mtu=&reserved=&fm=
+    static func parseWireGuard(_ raw: String) -> ProxyNode? {
+        guard let parts = splitURI(raw), let key = parts.userinfo, !key.isEmpty, parts.port > 0 else { return nil }
+        let q = Dictionary(parts.query.map { ($0.key.lowercased(), $0.value) }, uniquingKeysWith: { a, _ in a })
+        func value(_ keys: String...) -> String? { keys.lazy.compactMap { q[$0] }.first { !$0.isEmpty } }
+        guard let publicKey = value("publickey", "public_key", "peerpublickey") else { return nil }
+
+        var node = ProxyNode(name: parts.displayName, proto: .wireguard, server: parts.host, port: parts.port)
+        node.wgPrivateKey = key.removingPercentEncoding ?? key
+        node.wgPeerPublicKey = publicKey
+        node.wgPresharedKey = value("presharedkey", "preshared_key", "psk")
+        node.wgLocalAddress = value("address", "ip")?.split(separator: ",").map { item in
+            let address = item.trimmingCharacters(in: .whitespaces)
+            // sing-box 需要前綴長度
+            return address.contains("/") ? address : address + (address.contains(":") ? "/128" : "/32")
+        }
+        node.wgMTU = value("mtu").flatMap(Int.init)
+        let reserved = value("reserved")?.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+        node.wgReserved = reserved?.count == 3 ? reserved : nil
+        applyXrayParams(&node, query: parts.query)
+        return node
+    }
+
+    // MARK: - MASQUE
+
+    /// masque://[WARP 私鑰]@host:port?path=&headers=&sni=…（v2rayNG 格式；3x-ui 的帳密放在 headers）
+    static func parseMASQUE(_ raw: String) -> ProxyNode? {
+        guard let parts = splitURI(raw), parts.port > 0 else { return nil }
+        let q = parts.query
+        var node = ProxyNode(name: parts.displayName, proto: .masque, server: parts.host, port: parts.port)
+        if let key = parts.userinfo, !key.isEmpty { node.password = key.removingPercentEncoding ?? key }
+        applyTLS(&node, query: q, parts: parts, defaultTLS: true)
+        node.wsPath = q["path"]?.isEmpty == false ? q["path"] : nil
+        node.wsHost = q["host"]?.isEmpty == false ? q["host"] : nil
+        applyXrayParams(&node, query: q)
         return node
     }
 
@@ -445,9 +542,60 @@ enum URIParser {
             node.network = "http"
             node.wsPath = q["path"]?.isEmpty == false ? q["path"] : nil
             node.wsHost = q["host"]?.isEmpty == false ? q["host"] : nil
+        case "httpupgrade", "xhttp", "splithttp":
+            node.network = transport == "httpupgrade" ? "httpupgrade" : "xhttp"
+            node.wsPath = q["path"]?.isEmpty == false ? q["path"] : "/"
+            node.wsHost = q["host"]?.isEmpty == false ? q["host"] : nil
+        case "kcp", "mkcp":
+            node.network = "kcp"
         default:
-            break
+            if q["headerType"] == "http" {   // TCP 的 HTTP 偽裝
+                node.wsPath = q["path"]?.isEmpty == false ? q["path"] : "/"
+                node.wsHost = q["host"]?.isEmpty == false ? q["host"] : nil
+            }
         }
+    }
+
+    /// 共用：TLS / REALITY 欄位（trojan、ss、masque）。
+    private static func applyTLS(_ node: inout ProxyNode, query q: [String: String], parts: URIParts, defaultTLS: Bool) {
+        let security = (q["security"] ?? "").lowercased()
+        let hasReality = security == "reality" && q["pbk"]?.isEmpty == false
+        node.tls = hasReality || security == "tls" || (defaultTLS && security != "none")
+        node.sni = parts.sniValue
+        node.insecure = parts.insecureFlag
+        node.fingerprint = q["fp"]?.isEmpty == false ? q["fp"] : nil
+        node.alpn = parts.alpnList
+        if hasReality {
+            node.realityPublicKey = q["pbk"]
+            node.realityShortID = q["sid"]
+        }
+    }
+
+    // MARK: - 共用：只有 Xray 核心支援的參數
+
+    /// 出現任何一個就代表 sing-box 無法正確連線（或會少做一道驗證）。
+    private static let xrayTriggers: Set<String> = ["fm", "pqv", "ech", "vcn", "pcs", "authority"]
+    /// 只有節點已確定交給 Xray 時才一併保留；單獨出現時 sing-box 不需要它們。
+    private static let xrayCompanions: Set<String> = Set([
+        "spx", "cs", "mode", "extra", "x_padding_bytes", "sessionPlacement", "sessionKey",
+        "headerType", "seed", "mtu", "tti", "headers", "address", "publickey", "dns",
+    ]).union(XrayConfigBuilder.xhttpKeys)
+
+    private static func applyXrayParams(_ node: inout ProxyNode, query q: [String: String]) {
+        // HTTP/2 傳輸已被 Xray 移除，只有 sing-box 能連
+        guard node.network != "http" else { return }
+        var kept = q.filter { !$0.value.isEmpty && xrayTriggers.contains($0.key) }
+        if node.network != "grpc" { kept["authority"] = nil }
+        if node.proto == .vless, let encryption = q["encryption"], !encryption.isEmpty, encryption != "none" {
+            kept["encryption"] = encryption
+        }
+        if node.network == nil, q["headerType"] == "http" { kept["headerType"] = "http" }
+
+        guard !kept.isEmpty || node.needsXray else { return }
+        for (key, value) in q where !value.isEmpty && xrayCompanions.contains(key) { kept[key] = value }
+        if node.proto == .wireguard { kept = kept.filter { $0.key == "fm" } }   // 其餘已有專屬欄位
+        if kept["headerType"] == "none" { kept["headerType"] = nil }
+        node.xray = kept.isEmpty ? nil : kept
     }
 
     private static func truthy(_ value: String?) -> Bool {

@@ -90,6 +90,26 @@ final class RealityTests: XCTestCase {
         XCTAssertEqual(clientAuthKey, serverAuthKey)
     }
 
+    /// 新版 REALITY 伺服器（xtls/reality tls.go）只接受 X25519MLKEM768 排在 X25519 之前的 key_share，
+    /// 否則當成過時客戶端轉送到偽裝站，症狀是「伺服器驗證失敗」。這裡照伺服器的規則選公鑰並驗證 authKey。
+    func testRealityKeySharesSatisfyModernServer() throws {
+        guard #available(macOS 26.0, *) else { throw XCTSkip("ML-KEM 需要 macOS 26+") }
+        let serverPriv = Curve25519.KeyAgreement.PrivateKey()
+        var builder = ClientHelloBuilder(sni: "a.com", alpn: ["h2"], preset: .chrome)
+        builder.reality = RealityClientConfig(publicKey: serverPriv.publicKey.rawRepresentation, shortID: Data())
+        let out = try builder.build()
+
+        let shares = try keyShares(in: out.handshakeMessage)
+            .filter { $0.group == 0x11ec || $0.group == 0x001d }   // 略過 GREASE
+        XCTAssertEqual(shares.map(\.group), [0x11ec, 0x001d])
+        XCTAssertEqual(shares.map(\.data.count), [1184 + 32, 32])
+
+        let peer = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: XCTUnwrap(shares.last).data)
+        let shared = try serverPriv.sharedSecretFromKeyAgreement(with: peer).withUnsafeBytes { Data($0) }
+        let random = Data([UInt8](out.handshakeMessage)[6..<38])
+        XCTAssertEqual(out.authKey, RealityCrypto.authKey(x25519Shared: shared, helloRandom: random))
+    }
+
     // MARK: X.509 抽取 + 伺服器驗證
 
     func testServerCertVerification() {
@@ -130,4 +150,23 @@ final class RealityTests: XCTestCase {
         let content = tbs + sigAlg + sigVal
         return Data([0x30, UInt8(content.count)] + content)
     }
+}
+
+/// 從 ClientHello 握手訊息取出 key_share 擴充的各個 (group, key_exchange)。
+func keyShares(in message: Data) throws -> [(group: Int, data: Data)] {
+    var r = ByteReader(message)
+    _ = try r.take(4 + 2 + 32)                                    // 握手標頭、版本、random
+    _ = try r.u8Vec(); _ = try r.u16Vec(); _ = try r.u8Vec()      // session_id、cipher、compression
+    var exts = ByteReader(try r.u16Vec())
+    while exts.remaining >= 4 {
+        let type = try exts.u16()
+        let body = try exts.u16Vec()
+        guard type == 0x0033 else { continue }
+        var outer = ByteReader(body)
+        var list = ByteReader(try outer.u16Vec())
+        var result: [(group: Int, data: Data)] = []
+        while list.remaining >= 4 { result.append((try list.u16(), Data(try list.u16Vec()))) }
+        return result
+    }
+    return []
 }

@@ -2,6 +2,24 @@
 
 版本依語意化版本（SemVer）。
 
+## v0.8.0（build 15）
+
+### 新增
+- **支援 3x-ui 3.13 的新節點**：XHTTP（含上下行分離與 XMUX）、mKCP、MASQUE、VLESS 加密、REALITY ML-DSA-65、FinalMask、HTTPUpgrade，以及 Hysteria 2 的 Gecko 混淆與連接埠跳躍。sing-box 不支援的節點由內嵌的官方 Xray 核心連線，分流、DNS、TUN 與中轉照常可用。
+- **憑證指紋**：含 `pinSHA256` 的 Hysteria 2 與 TLS 節點可以直接匯入，不必再改用 JSON。
+- **3x-ui 訂閱**：支援裝置數限制（HWID）、面板公告與訂閱名稱。裝置識別碼是隨機產生的，只有面板要求時才會送出，而且每個面板收到的都不同。
+- 節點編輯器可以修改 XHTTP 等節點的進階參數。
+
+### 修正
+- **連不上新版 Xray 的 REALITY 伺服器**：Xray 26.10.31 起要求後量子金鑰交換（X25519MLKEM768）。原生引擎在 macOS 26 以上已支援；較舊的 macOS 請改用 sing-box 引擎。
+- **規則檔下載不到就無法連線**：常用分流規則改為隨 App 內嵌，更新時經由代理下載。GitHub 連不上時也能正常啟動。
+- **更新 App 後仍在用舊核心**：現在一律使用版本最新的核心，不會再被以前下載過的舊版蓋過。
+- 加密方式設為自動的 VMess + TLS 節點連不上新版 Xray 伺服器。
+- 更新訂閱後，選取的節點、群組成員與中轉設定不會因為節點改名而遺失。
+
+### 改善
+- sing-box 核心更新為 1.14.11，新增 Xray 核心 26.12.22；自動下載的核心會核對官方雜湊值。
+
 ## v0.7.0（build 14）
 
 - 節點頁可選取或貼上 sing-box 客戶端 JSON。匯入 hy2vpn 設定後可切換 VLESS + XTLS Vision + REALITY 與 Hysteria 2；DNS、分流與 TUN 沿用 ShadowSpace 的設定。
