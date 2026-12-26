@@ -3,6 +3,31 @@ import XCTest
 
 final class ImportServiceTests: XCTestCase {
 
+    func testManualImportKeepsOriginalOnPasswordOnlyChange() {
+        var original = ProxyNode(name: "A", proto: .socks, server: "node.invalid", port: 1080)
+        original.password = "fixture-original"
+        var incoming = original
+        incoming.id = UUID()
+        incoming.password = "fixture-edited"
+        let result = ImportService.mergeNodes([incoming], into: [original])
+        XCTAssertEqual(result.nodes, [original])
+        XCTAssertEqual(result.added, 0)
+        XCTAssertTrue(result.upgraded.isEmpty)
+    }
+
+    func testManualImportKeepsFirstOfRepeatedNewNames() {
+        let original = ProxyNode(name: "A", proto: .socks, server: "node.invalid", port: 1080)
+        var renamed = original
+        renamed.id = UUID()
+        renamed.name = "B"
+        var duplicate = renamed
+        duplicate.id = UUID()
+        let result = ImportService.mergeNodes([renamed, duplicate], into: [original])
+        XCTAssertEqual(result.nodes, [original, renamed])
+        XCTAssertEqual(result.added, 1)
+        XCTAssertTrue(result.upgraded.isEmpty)
+    }
+
     private func classify(_ s: String) -> ImportService.URLImport {
         ImportService.classifyURL(URL(string: s)!)
     }
