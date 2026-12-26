@@ -7,6 +7,8 @@ struct SettingsView: View {
     @EnvironmentObject private var state: AppState
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var showConfigSheet = false
+    @State private var backupReview: BackupReview?
+    @State private var readingBackup = false
 
     private let remoteDNSPresets: [(String, String)] = [
         ("Google (8.8.8.8)", "8.8.8.8"),
@@ -41,6 +43,14 @@ struct SettingsView: View {
         .navigationTitle("設定")
         .sheet(isPresented: $showConfigSheet) {
             ConfigViewerSheet(json: state.generatedConfigJSON())
+        }
+        .sheet(item: $backupReview) { review in
+            BackupReviewSheet(
+                current: state.currentBackupCounts, incoming: review.counts,
+                incomplete: review.hasMissingSections, connection: state.connectionState
+            ) { confirmed in
+                state.restoreBackup(review, confirmed: confirmed)
+            }
         }
     }
 
@@ -366,7 +376,14 @@ struct SettingsView: View {
             Button("檢視產生的 sing-box 設定") { showConfigSheet = true }
 #endif
             Button("匯出備份…") { exportBackup() }
-            Button("匯入備份…") { importBackup() }
+            Button("預覽並匯入備份…") { previewBackup() }
+                .disabled(readingBackup)
+            if readingBackup {
+                ProgressView("正在讀取備份…").controlSize(.small)
+            }
+            Text("備份可能包含密碼與訂閱網址，請妥善保管。選檔後可先預覽或取消。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -410,23 +427,33 @@ struct SettingsView: View {
         panel.allowedContentTypes = [.json]
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
-            try data.write(to: url)
+            try data.write(to: url, options: .atomic)
             state.toastMessage = "已匯出備份"
         } catch {
             state.errorMessage = "匯出備份失敗：\(error.localizedDescription)"
         }
     }
 
-    private func importBackup() {
+    private func previewBackup() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.json]
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        guard let data = try? Data(contentsOf: url) else {
-            state.errorMessage = "無法讀取備份檔"
-            return
+        readingBackup = true
+        Task { @MainActor in
+            defer { readingBackup = false }
+            do {
+                backupReview = try await Task.detached(priority: .userInitiated) {
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    return try BackupReview(data: Data(contentsOf: url))
+                }.value
+            } catch let error as CocoaError where error.isFileError {
+                state.errorMessage = String(localized: "無法讀取備份檔。原有資料未變更。")
+            } catch {
+                state.errorMessage = String(localized: "無法辨識這份備份。請選擇由 ShadowSpace 匯出的 JSON。原有資料未變更。")
+            }
         }
-        state.importBackup(data)
     }
 
     private func toggleLaunchAtLogin(_ enabled: Bool) {

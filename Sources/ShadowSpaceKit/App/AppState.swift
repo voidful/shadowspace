@@ -1390,13 +1390,13 @@ final class AppState: ObservableObject {
         Self.encodeState(snapshot())
     }
 
-    /// 從備份資料還原（覆蓋目前所有設定）。
+    var currentBackupCounts: BackupCounts { BackupCounts(snapshot()) }
+
+    /// Recheck the live connection on the main actor at the instant of replacement.
     @discardableResult
-    func importBackup(_ data: Data) -> Bool {
-        guard let p = try? JSONDecoder().decode(PersistedState.self, from: data) else {
-            errorMessage = "備份檔格式不正確，無法匯入。"
-            return false
-        }
+    func restoreBackup(_ review: BackupReview, confirmed: Bool) -> Bool {
+        guard review.canRestore(confirmed: confirmed, connection: connectionState) else { return false }
+        let p = review.replacement
         nodes = p.nodes
         subscriptions = p.subscriptions
         rules = p.rules

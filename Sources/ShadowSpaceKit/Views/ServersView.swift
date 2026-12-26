@@ -458,6 +458,9 @@ struct ImportSheet: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
 #endif
+            Text("貼上時不會匯入。按下匯入後可能更新現有項目、連線取得訂閱，或重新套用使用中的設定。若只想查看備份，請至「設定」的「進階」。")
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
             TextEditor(text: $text)
                 .font(.body.monospaced())
                 .frame(minHeight: 160)

@@ -353,3 +353,25 @@
 "AmneziaWG（vpn://）節點請改用 AmneziaVPN App。" = "For AmneziaWG (vpn://) nodes, use the AmneziaVPN app.";
 "公告：%@" = "Announcement: %@";
 "略過重複節點" = "Skipped duplicate nodes";
+
+/* Offline backup review */
+"備份預覽" = "Backup preview";
+"目前只在本機預覽，尚未寫入設定。預覽不會連線、更新訂閱或下載引擎。" = "This local preview has made no changes. Previewing does not connect, refresh subscriptions or download engines.";
+"項目" = "Item";
+"目前" = "Current";
+"還原後" = "After restore";
+"自動連線" = "Auto-connect";
+"訂閱排程更新" = "Scheduled refresh";
+"已開啟" = "On";
+"已關閉" = "Off";
+"還原會取代全部設定、模式與選取項目。即使數量相同，內容也可能不同。建議先匯出目前的備份。" = "Restoring replaces all data, preferences, mode and selection. Equal counts can hide changes. Export your current backup first.";
+"這份備份缺少部分欄位。缺少的資料會清空或回到預設值。" = "Some sections are missing. Restoring clears those sections or resets them to defaults.";
+"僅能預覽。若要還原，請先取消並自行中斷連線。" = "Preview only. To restore, cancel and disconnect first.";
+"我了解還原會覆寫現有資料" = "I understand this replaces my existing data";
+"覆寫並還原" = "Replace and Restore";
+"預覽並匯入備份…" = "Preview and Import Backup…";
+"正在讀取備份…" = "Reading backup…";
+"備份可能包含密碼與訂閱網址，請妥善保管。選檔後可先預覽或取消。" = "Backups can contain passwords and subscription URLs. Keep them private. Choose a file to preview or cancel.";
+"無法讀取備份檔。原有資料未變更。" = "Could not read the backup. Your data is unchanged.";
+"無法辨識這份備份。請選擇由 ShadowSpace 匯出的 JSON。原有資料未變更。" = "Unrecognized backup. Choose a JSON backup exported by ShadowSpace. Your data is unchanged.";
+"貼上時不會匯入。按下匯入後可能更新現有項目、連線取得訂閱，或重新套用使用中的設定。若只想查看備份，請至「設定」的「進階」。" = "Pasting here makes no changes. Import may update existing items, contact subscriptions or reapply active settings. To review a backup, go to Settings → Advanced.";
