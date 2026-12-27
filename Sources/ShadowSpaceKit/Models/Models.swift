@@ -491,7 +491,7 @@ enum TLSFingerprintOptions {
     }
 }
 
-struct AppSettings: Codable {
+struct AppSettings: Codable, Equatable {
     var mixedPort = 7890
     var apiPort = 9090
     var apiSecret = UUID().uuidString

@@ -53,6 +53,47 @@ final class BackupReviewTests: XCTestCase {
         XCTAssertEqual(preview.replacement.groups.count, 1)
     }
 
+    func testEqualCountsDoNotHideDifferentValuesOrOrder() throws {
+        var saved = PersistedState()
+        saved.nodes = [ProxyNode(name: "fixture", proto: .socks, server: "example.invalid", port: 1080)]
+        saved.groups = [ProxyGroup(name: "first"), ProxyGroup(name: "second")]
+        saved.rules = [UserRule(), UserRule()]
+        saved.subscriptions = [Subscription(name: "fixture", url: "https://example.invalid")]
+        let preview = try review(saved)
+        let same = preview.differences(from: saved)
+        XCTAssertEqual(same, BackupDifferences(nodes: false, subscriptions: false, groups: false,
+                                              rules: false, settings: false, modeOrSelection: false))
+
+        var current = saved
+        current.nodes[0].password = "synthetic-credential"
+        current.subscriptions[0].url += "/updated"
+        current.groups.reverse()
+        current.rules.reverse()
+        current.settings.apiSecret = "synthetic-setting"
+        XCTAssertEqual(preview.counts, BackupCounts(current))
+        let changes = preview.differences(from: current)
+        XCTAssertEqual(changes, BackupDifferences(nodes: true, subscriptions: true, groups: true,
+                                                 rules: true, settings: true, modeOrSelection: false))
+        XCTAssertTrue(Mirror(reflecting: changes).children.allSatisfy { $0.value is Bool })
+    }
+
+    func testPreferencesModeAndSelectionAreComparedWithoutExposingContent() throws {
+        var saved = PersistedState()
+        saved.settings.subAutoUpdateHours = 1
+        let preview = try review(saved)
+        var other = saved
+        other.settings.subAutoUpdateHours = 24
+        XCTAssertEqual(preview.counts, BackupCounts(other))
+        XCTAssertTrue(preview.differences(from: other).settings)
+        other = saved
+        other.mode = .global
+        XCTAssertTrue(preview.differences(from: other).modeOrSelection)
+        other = saved
+        other.selectedNodeID = UUID()
+        XCTAssertTrue(preview.differences(from: other).modeOrSelection)
+        XCTAssertFalse(preview.differences(from: other).settings)
+    }
+
     func testDuplicateIdentifiersAreRejected() {
         var state = PersistedState()
         let group = ProxyGroup(name: "Example")

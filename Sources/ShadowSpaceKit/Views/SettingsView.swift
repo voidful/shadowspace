@@ -45,8 +45,9 @@ struct SettingsView: View {
             ConfigViewerSheet(json: state.generatedConfigJSON())
         }
         .sheet(item: $backupReview) { review in
+            let comparison = state.compareBackup(review)
             BackupReviewSheet(
-                current: state.currentBackupCounts, incoming: review.counts,
+                current: comparison.counts, incoming: review.counts, differences: comparison.differences,
                 incomplete: review.hasMissingSections, connection: state.connectionState
             ) { confirmed in
                 state.restoreBackup(review, confirmed: confirmed)

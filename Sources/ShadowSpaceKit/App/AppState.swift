@@ -1390,7 +1390,10 @@ final class AppState: ObservableObject {
         Self.encodeState(snapshot())
     }
 
-    var currentBackupCounts: BackupCounts { BackupCounts(snapshot()) }
+    func compareBackup(_ review: BackupReview) -> (counts: BackupCounts, differences: BackupDifferences) {
+        let current = snapshot()
+        return (BackupCounts(current), review.differences(from: current))
+    }
 
     /// Recheck the live connection on the main actor at the instant of replacement.
     @discardableResult

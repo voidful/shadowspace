@@ -19,6 +19,17 @@ struct BackupCounts: Equatable {
     }
 }
 
+/// Compare the decoded values locally, including record order and identifiers.
+/// Keep only change flags so neither snapshot has to enter the sheet.
+struct BackupDifferences: Equatable {
+    let nodes: Bool
+    let subscriptions: Bool
+    let groups: Bool
+    let rules: Bool
+    let settings: Bool
+    let modeOrSelection: Bool
+}
+
 /// Decode once and keep that exact snapshot for a possible restore.
 /// The more permissive on-disk migration decoder remains unchanged.
 struct BackupReview: Identifiable, Decodable {
@@ -67,6 +78,17 @@ struct BackupReview: Identifiable, Decodable {
         replacement = snapshot
         counts = BackupCounts(snapshot)
         hasMissingSections = !missing.isEmpty
+    }
+
+    func differences(from current: PersistedState) -> BackupDifferences {
+        BackupDifferences(
+            nodes: current.nodes != replacement.nodes,
+            subscriptions: current.subscriptions != replacement.subscriptions,
+            groups: current.groups != replacement.groups,
+            rules: current.rules != replacement.rules,
+            settings: current.settings != replacement.settings,
+            modeOrSelection: current.mode != replacement.mode || current.selectedNodeID != replacement.selectedNodeID
+        )
     }
 
     func canRestore(confirmed: Bool, connection: ConnectionState) -> Bool {

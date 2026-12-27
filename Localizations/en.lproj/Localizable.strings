@@ -364,7 +364,13 @@
 "訂閱排程更新" = "Scheduled refresh";
 "已開啟" = "On";
 "已關閉" = "Off";
-"還原會取代全部設定、模式與選取項目。即使數量相同，內容也可能不同。建議先匯出目前的備份。" = "Restoring replaces all data, preferences, mode and selection. Equal counts can hide changes. Export your current backup first.";
+/* Backup comparisons contain no names or credentials. */
+"比對" = "Status";
+"不同" = "Different";
+"相同" = "Same";
+"完整設定（含上方開關）" = "All settings (including the switches above)";
+"模式與選取項目" = "Mode and selection";
+"還原會覆寫目前資料。比對包含順序和識別碼，僅顯示差異狀態。建議先匯出目前的備份。" = "Restoring replaces your data. Comparisons include order and IDs. Only the change status is shown. Export a backup first.";
 "這份備份缺少部分欄位。缺少的資料會清空或回到預設值。" = "Some sections are missing. Restoring clears those sections or resets them to defaults.";
 "僅能預覽。若要還原，請先取消並自行中斷連線。" = "Preview only. To restore, cancel and disconnect first.";
 "我了解還原會覆寫現有資料" = "I understand this replaces my existing data";
