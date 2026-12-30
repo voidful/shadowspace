@@ -21,6 +21,8 @@ ShadowSpace 是一款 Shadowrocket 風格的 macOS 代理工具。它保留簡�
 <img src="docs/screenshot-main.png" width="560" alt="ShadowSpace 主視窗">
 </div>
 
+[建置規則](Makefile) · [套件設定](Package.swift) · [測試](Tests) · [封裝說明](PACKAGING.md)
+
 ## 只想看備份會改到哪些資料
 
 以下是目前原始碼的介面。已安裝的舊版若只有「匯入備份…」按鈕，選檔後可能直接覆寫，請勿用它試看。
